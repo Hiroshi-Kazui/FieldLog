@@ -72,7 +72,7 @@ src/
 |---|---|---|---|
 | A | marker_id | string | markers.id への参照 |
 | B | timestamp | Date | サーバー側で `new Date()`(クライアント時刻を信用しない) |
-| C | recorded_by | string | `Session.getActiveUser().getEmail()` |
+| C | recorded_by | string | `Session.getActiveUser().getEmail()`。実行=デプロイ者本人＋個人Gアカウント利用者では空になる(フェーズ1は空を許容・計画書§6) |
 | D | result | enum | フェーズ1は `met`(会えた)のみ。config.js に定義して一元管理(将来の選択肢追加に備える) |
 | E | memo | string | 自由記述。**クライアント表示時は必ず textContent で扱う(XSS)** |
 
@@ -84,7 +84,7 @@ src/
 
 ## 4. セキュリティ既定値(非交渉)
 
-1. Webアプリのアクセス設定は **Googleログイン必須**。「全員(匿名含む)」は禁止。実行ユーザーは「自分(デプロイした本人)」とし、シートは開発者アカウントの権限で読み書きする(利用者へのシート直接共有は不要)。
+1. Webアプリのアクセス設定は **Googleログイン必須**。「全員(匿名含む)」は禁止。実行ユーザーは「自分(デプロイした本人)」とし、シートは開発者アカウントの権限で読み書きする(利用者へのシート直接共有は不要)。マニフェスト値は `ANYONE`(=ログイン必須。匿名の `ANYONE_ANONYMOUS` とは別物)。本設定の帰結として、他ドメイン(個人Gアカウント)利用者の `recorded_by` は空になる(フェーズ1は許容・計画書§6)。
 2. Maps API キー: Script Properties 格納 + Google Cloud 側で HTTP リファラ制限(`https://script.google.com/*` と WebアプリURL)。
 3. すべての入力(marker_id, result, memo)はサーバー側 `api.js` で検証する。クライアント側検証はUX目的のみ。
 4. memo 等ユーザー入力の画面反映は `textContent` / エスケープ経由のみ。`innerHTML` への流し込み禁止。
@@ -98,6 +98,7 @@ src/
 - **ボトムシートモーダル**: 画面下部から出現、下スワイプ/背景タップで閉じる。入力要素は画面下半分に収め、親指で完結させる。
 - **マーカー色分け**: 状態→色は config 由来の1箇所で定義。色だけに頼らず形/ラベルでも区別(色覚多様性対応)。
 - **初期ロード**: 地図初期化 → `getMarkers` の1回呼び出しで全マーカー取得(マーカー毎のAPI呼び出し禁止。読み込みは `getValues()` 一括)。
+- **リトライの冪等性**: `google.script.run` のタイムアウト後に再送すると visits に同一「会えた」が重複追記され得る(冪等キーなし)。フェーズ1は低頻度のため許容。頻発するなら client 生成の request_id 列導入を検討する。
 
 ---
 

@@ -1,0 +1,131 @@
+<script>
+  /**
+   * 地図初期化・マーカー描画・状態別の見た目。
+   * 色(未訪問=グレー / 会えた=緑)に加え、訪問拒否は赤い縁取り+「×」ラベルで
+   * 色のみに依存しない区別をする(色覚多様性対応)。
+   * 視覚マーカーとは別に、透明な大径マーカー(直径約44px)を重ねてタップ域を確保する。
+   */
+  var gMap, gMarkers = {};
+
+  function markerIcon(m) {
+    var met = m.status === STATUS.MET;
+    return {
+      path: google.maps.SymbolPath.CIRCLE,
+      scale: 12,
+      fillColor: met ? '#188038' : '#9aa0a6',
+      fillOpacity: 1,
+      strokeColor: m.doNotVisit ? '#c5221f' : '#ffffff',
+      strokeWeight: m.doNotVisit ? 4 : 2,
+    };
+  }
+
+  function markerLabel(m) {
+    if (m.doNotVisit) return { text: '×', color: '#ffffff', fontWeight: 'bold', fontSize: '15px' };
+    return null;
+  }
+
+  // 透明の当たり判定用アイコン(半径22px=直径44px)。視覚は markerIcon が担う
+  function hitIcon() {
+    return {
+      path: google.maps.SymbolPath.CIRCLE,
+      scale: 22,
+      fillColor: '#000000',
+      fillOpacity: 0.01,
+      strokeOpacity: 0,
+    };
+  }
+
+  function initMap() {
+    gMap = new google.maps.Map(document.getElementById('map'), {
+      center: MAP_CONFIG.CENTER,
+      zoom: MAP_CONFIG.ZOOM,
+      clickableIcons: false,
+      gestureHandling: 'greedy',
+      streetViewControl: false,
+      mapTypeControl: false,
+      fullscreenControl: false,
+    });
+    loadMarkers();
+  }
+
+  function clearMarkers() {
+    Object.keys(gMarkers).forEach(function (id) {
+      gMarkers[id].visible.setMap(null);
+      gMarkers[id].hit.setMap(null);
+    });
+    gMarkers = {};
+  }
+
+  function loadMarkers() {
+    showLoading(true);
+    callServer('getMarkers')
+      .then(function (data) {
+        clearMarkers();
+        (data.markers || []).forEach(addMarker);
+        showLoading(false);
+        maybeShowHint();
+      })
+      .catch(function (e) {
+        showFatal('マーカーの取得に失敗しました: ' + e.message, true);
+      });
+  }
+
+  function addMarker(m) {
+    var pos = { lat: m.lat, lng: m.lng };
+    var visible = new google.maps.Marker({
+      position: pos, map: gMap, title: m.name,
+      icon: markerIcon(m), label: markerLabel(m), clickable: false, zIndex: 1,
+    });
+    var hit = new google.maps.Marker({
+      position: pos, map: gMap, title: m.name,
+      icon: hitIcon(), cursor: 'pointer', zIndex: 2,
+    });
+    var entry = { visible: visible, hit: hit, data: m };
+    hit.addListener('click', function () { openSheet(entry.data); });
+    gMarkers[m.id] = entry;
+  }
+
+  // 保存/トグル後は該当マーカーの見た目だけ差し替える(地図の再ロードなし=課金・体感対策)
+  function refreshMarker(patch) {
+    var entry = gMarkers[patch.id];
+    if (!entry) return;
+    entry.data = Object.assign({}, entry.data, patch);
+    entry.visible.setIcon(markerIcon(entry.data));
+    entry.visible.setLabel(markerLabel(entry.data));
+  }
+
+  function showLoading(on) {
+    var el = document.getElementById('loading');
+    if (!el) return;
+    if (on) { el.textContent = '地図を読み込み中…'; }
+    el.hidden = !on;
+  }
+
+  function showFatal(text, retry) {
+    var el = document.getElementById('loading');
+    if (!el) return;
+    el.hidden = false;
+    el.textContent = text; // textContent 固定(XSS対策)
+    if (retry) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'retry-btn';
+      btn.textContent = '再試行';
+      btn.addEventListener('click', loadMarkers);
+      el.appendChild(btn);
+    }
+  }
+
+  // 初回のみの操作ヒント(スマホ不慣れ層向け)。端末に既読を保存し以後は出さない
+  function maybeShowHint() {
+    try {
+      if (localStorage.getItem('fl_hint_seen')) return;
+      var el = document.getElementById('loading');
+      if (!el) return;
+      el.hidden = false;
+      el.textContent = '地図上の丸をタップして記録できます';
+      setTimeout(function () { el.hidden = true; }, 6000);
+      localStorage.setItem('fl_hint_seen', '1');
+    } catch (e) { /* localStorage 不可環境は無視 */ }
+  }
+</script>

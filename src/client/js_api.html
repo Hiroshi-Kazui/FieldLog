@@ -1,0 +1,35 @@
+<script>
+  /**
+   * google.script.run の Promise ラッパー。
+   * - withSuccessHandler / withFailureHandler の両方を必ず設定
+   * - タイムアウト付き(既定15秒)
+   * - サーバーのエンベロープ({ok,data|error})を解釈して resolve/reject
+   */
+  function callServer(fn, arg, timeoutMs) {
+    timeoutMs = timeoutMs || 15000;
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        reject(new Error('通信がタイムアウトしました'));
+      }, timeoutMs);
+
+      function done() { settled = true; clearTimeout(timer); }
+
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (settled) return;
+          done();
+          if (res && res.ok) resolve(res.data);
+          else reject(new Error(res && res.error ? res.error.message : '処理に失敗しました'));
+        })
+        .withFailureHandler(function (err) {
+          if (settled) return;
+          done();
+          reject(new Error(err && err.message ? err.message : '通信に失敗しました'));
+        })
+        [fn](arg);
+    });
+  }
+</script>

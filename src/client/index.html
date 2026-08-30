@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <?!= include('client/styles') ?>
+</head>
+<body>
+  <div id="map" role="application" aria-label="訪問先の地図"></div>
+
+  <div id="loading" class="loading" role="status" aria-live="polite">地図を読み込み中…</div>
+
+  <!-- ボトムシート型 記録入力モーダル -->
+  <div id="sheet-backdrop" class="backdrop" hidden></div>
+  <div id="sheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <h2 id="sheet-title" class="sheet-title"></h2>
+    <p id="sheet-status" class="sheet-status"></p>
+
+    <!-- 主要動線: 「会えた」は1タップで完了できるようメモより上に置く(キーボードで隠れない) -->
+    <button id="btn-met" class="btn btn-primary" type="button">「会えた」を記録</button>
+
+    <label class="field" for="memo">
+      <span>メモ（任意）</span>
+      <textarea id="memo" maxlength="<?= memoMaxLen ?>" rows="3" placeholder="気づいたこと（任意）"></textarea>
+    </label>
+
+    <label class="toggle" for="chk-refusal">
+      <input type="checkbox" id="chk-refusal">
+      <span>この家を「訪問拒否」にする</span>
+    </label>
+
+    <p id="sheet-msg" class="sheet-msg" role="alert" aria-live="assertive"></p>
+    <button id="sheet-close" class="btn btn-ghost" type="button">閉じる</button>
+  </div>
+
+  <script>
+    // サーバー制御値の注入(ユーザー入力ではない)
+    var MAP_CONFIG = <?!= mapConfig ?>;
+    var STATUS = <?!= statusEnum ?>;
+  </script>
+  <?!= include('client/js_api') ?>
+  <?!= include('client/js_map') ?>
+  <?!= include('client/js_modal') ?>
+
+  <!-- Maps JavaScript API。キーはサーバーが Script Properties から注入(エスケープ出力) -->
+  <script src="https://maps.googleapis.com/maps/api/js?key=<?= apiKey ?>&callback=initMap&loading=async" async defer></script>
+</body>
+</html>
