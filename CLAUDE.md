@@ -51,3 +51,21 @@ GAS Webアプリ + Maps JavaScript API + Google スプレッドシートで、�
 | `usability-reviewer` | スマホUX最適化のレビュー |
 
 設計判断を伴う実装(新モジュール追加、レイヤー変更、データ構造変更)の前には `gas-architect` に設計させてから着手する。
+
+## ハーネス構成(.claude/)
+
+Anthropic 推奨の3層構成。指針は本 CLAUDE.md と docs、専門判断は agents、機械的強制は hooks が担う。
+
+| 層 | 実体 | 役割 |
+|---|---|---|
+| 指針 | `CLAUDE.md` / `docs/` | 規約・アーキテクチャ・要件の正典 |
+| 専門役割 | `.claude/agents/*` | 設計・4観点レビュー(read-only) |
+| 強制 | `.claude/settings.json` + `.claude/hooks/*.js` | セキュリティ非交渉の機械チェック |
+
+### hooks(Node製・jq非依存、`settings.json` で配線)
+
+- `guard-writes.js` (PreToolUse Write|Edit): **ブロック** — APIキーのコード直書き / `appsscript.json` の匿名アクセス
+- `warn-client-xss.js` (PostToolUse Write|Edit): **助言** — `src/client/*.html` の `innerHTML`/`<?!=` 検出
+- `remind-clasp-push.js` (PreToolUse Bash|PowerShell): **助言** — `clasp push` 前に `/review-gate` を促す
+
+hooks は permissions モードに依らず発火する。強制チェックの追加・変更はこの層で行う。
