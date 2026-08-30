@@ -14,3 +14,6 @@ desktop.ini
 
 # ローカル設定(チーム共有しない個人設定)
 .claude/settings.local.json
+
+# GoogleAPI
+docs/google_api.txt
