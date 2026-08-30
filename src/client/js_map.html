@@ -1,8 +1,8 @@
 <script>
   /**
    * 地図初期化・マーカー描画・状態別の見た目。
-   * 色(未訪問=グレー / 会えた=緑)に加え、訪問拒否は赤い縁取り+「×」ラベルで
-   * 色のみに依存しない区別をする(色覚多様性対応)。
+   * 色(未訪問=グレー / 会えた=緑 / 空き家=青)に加え、会えた=◯・空き家=空・
+   * 訪問拒否=赤い縁取り+×ラベルで、色のみに依存しない区別をする(色覚多様性対応)。
    * 視覚マーカーとは別に、透明な大径マーカー(直径約44px)を重ねてタップ域を確保する。
    */
   var gMap, gMarkers = {};
@@ -24,10 +24,11 @@
     };
   }
 
-  // 色のみに依存しないよう記号も併用。訪問拒否(×)を最優先、次に空き家(空)
+  // 色のみに依存しないよう記号も併用。訪問拒否(×)を最優先、次に空き家(空)/会えた(✓)
   function markerLabel(m) {
     if (m.doNotVisit) return { text: '×', color: '#ffffff', fontWeight: 'bold', fontSize: '15px' };
     if (m.status === STATUS.VACANT) return { text: '空', color: '#ffffff', fontWeight: 'bold', fontSize: '12px' };
+    if (m.status === STATUS.MET) return { text: '◯', color: '#ffffff', fontWeight: 'bold', fontSize: '13px' };
     return null;
   }
 

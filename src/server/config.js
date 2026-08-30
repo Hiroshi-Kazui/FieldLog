@@ -16,7 +16,7 @@ var CONFIG = {
   VISITS_COL: { MARKER_ID: 1, TIMESTAMP: 2, RECORDED_BY: 3, RESULT: 4, MEMO: 5 },
   VISITS_HEADER: ['marker_id', 'timestamp', 'recorded_by', 'result', 'memo'],
 
-  // 状態 enum(markers.status)。フェーズ1は未訪問/会えた の2値
+  // 状態 enum(markers.status)。未訪問/会えた/空き家 の3値
   STATUS: { NOT_VISITED: 'not_visited', MET: 'met', VACANT: 'vacant' },
   // 訪問結果 enum(visits.result)。会えた(met) / 空き家(vacant)
   RESULT: { MET: 'met', VACANT: 'vacant' },

@@ -13,6 +13,9 @@ function validateRecordInput_(input) {
   if (!input.markerId || typeof input.markerId !== 'string') {
     errors.push('markerId が不正です');
   }
+  if (input.result !== CONFIG.RESULT.MET && input.result !== CONFIG.RESULT.VACANT) {
+    errors.push('result が不正です');
+  }
   if (input.memo != null && typeof input.memo !== 'string') {
     errors.push('memo の形式が不正です');
   }
