@@ -25,7 +25,11 @@ function readStdin() {
   }
   const input = data.tool_input || {};
   const command = String(input.command || '');
-  if (!/clasp\s+push/.test(command)) process.exit(0);
+  // git commit のメッセージ本文に "clasp push" が含まれる誤検知を除外
+  if (/\bgit\s+commit\b/.test(command)) process.exit(0);
+  // 実際のコマンド位置(行頭 or シェル区切りの直後)の clasp push のみを対象にする。
+  // "XSS/clasp push" のような文字列内の言及にはマッチさせない
+  if (!/(?:^|[;&|\n])\s*clasp\s+push\b/.test(command)) process.exit(0);
 
   process.stdout.write(
     JSON.stringify({
