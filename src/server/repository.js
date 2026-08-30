@@ -78,7 +78,7 @@ function findMarkerRow_(sh, markerId) {
  * 「会えた」記録を visits に追記し、markers.status を met に更新する。
  * 追記と status 更新は同一ロック内で行う。
  */
-function appendVisitAndMarkStatus_(markerId, memo, email) {
+function appendVisitAndSetStatus_(markerId, memo, email, result) {
   return withLock_(function () {
     var ss = getSpreadsheet_();
     var markers = ss.getSheetByName(CONFIG.SHEETS.MARKERS);
@@ -87,15 +87,16 @@ function appendVisitAndMarkStatus_(markerId, memo, email) {
     var row = findMarkerRow_(markers, markerId);
     if (row < 0) throw new Error('MARKER_NOT_FOUND');
     // recorded_by: 「実行=自分」+個人Gmail 利用者では空になり得る(フェーズ1は空を許容 — 計画書§6)
+    // status は result と同値(met / vacant)
     visits.appendRow([
       String(markerId),
       new Date(), // サーバー時刻。クライアント時刻は信用しない
       String(email || ''),
-      CONFIG.RESULT.MET,
+      result,
       String(memo || ''),
     ]);
-    markers.getRange(row, CONFIG.MARKERS_COL.STATUS).setValue(CONFIG.STATUS.MET);
-    return { markerId: String(markerId), status: CONFIG.STATUS.MET };
+    markers.getRange(row, CONFIG.MARKERS_COL.STATUS).setValue(result);
+    return { markerId: String(markerId), status: result };
   });
 }
 
@@ -114,10 +115,11 @@ function setDoNotVisit_(markerId, flag) {
  * 初期セットアップ。markers/visits シート付きスプレッドシートを作成し、
  * その ID を Script Properties に保存する。GAS エディタから1回だけ実行する。
  * 冪等: 既に有効な SPREADSHEET_ID があれば再作成しない。
- * 末尾 `_` で google.script.run 非公開(クライアントから初期化を叩かせない)。
- * GAS エディタの関数選択では `_` 付きも実行可能。
+ * GAS エディタの関数選択に出す必要があるため公開関数のまま(末尾 `_` にすると
+ * エディタのドロップダウンに現れず実行できない)。google.script.run 経由の露出は残るが、
+ * 冪等・返却は SPREADSHEET_ID のみ・シートは利用者未共有のため実害は軽微。
  */
-function setup_() {
+function setup() {
   var props = getProps_();
   var existing = props.getProperty(CONFIG.PROP_KEYS.SPREADSHEET_ID);
   if (existing) {

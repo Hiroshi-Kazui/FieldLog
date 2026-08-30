@@ -17,8 +17,11 @@
     <h2 id="sheet-title" class="sheet-title"></h2>
     <p id="sheet-status" class="sheet-status"></p>
 
-    <!-- 主要動線: 「会えた」は1タップで完了できるようメモより上に置く(キーボードで隠れない) -->
-    <button id="btn-met" class="btn btn-primary" type="button">「会えた」を記録</button>
+    <!-- 主要動線: 記録ボタンはメモより上に置く(キーボードで隠れない) -->
+    <div class="btn-row">
+      <button id="btn-met" class="btn btn-met" type="button" aria-label="会えた を記録">◯</button>
+      <button id="btn-vacant" class="btn btn-vacant" type="button" aria-label="空き家 を記録">空</button>
+    </div>
 
     <label class="field" for="memo">
       <span>メモ（任意）</span>

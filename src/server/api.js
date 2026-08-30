@@ -29,7 +29,7 @@ function recordVisit(input) {
     if (errors.length) return err_('INVALID_INPUT', errors.join(' / '));
     var rec = buildVisitRecord_(input);
     var email = getActiveUserEmail_();
-    return ok_(appendVisitAndMarkStatus_(rec.markerId, rec.memo, email));
+    return ok_(appendVisitAndSetStatus_(rec.markerId, rec.memo, email, rec.result));
   } catch (e) {
     return err_(errorCode_(e), userMessage_(e));
   }

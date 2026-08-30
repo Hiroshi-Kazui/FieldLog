@@ -7,20 +7,27 @@
    */
   var gMap, gMarkers = {};
 
+  function statusColor(status) {
+    if (status === STATUS.MET) return '#188038'; // 会えた: 緑
+    if (status === STATUS.VACANT) return '#1a73e8'; // 空き家: 青
+    return '#9aa0a6'; // 未訪問: グレー
+  }
+
   function markerIcon(m) {
-    var met = m.status === STATUS.MET;
     return {
       path: google.maps.SymbolPath.CIRCLE,
       scale: 12,
-      fillColor: met ? '#188038' : '#9aa0a6',
+      fillColor: statusColor(m.status),
       fillOpacity: 1,
       strokeColor: m.doNotVisit ? '#c5221f' : '#ffffff',
       strokeWeight: m.doNotVisit ? 4 : 2,
     };
   }
 
+  // 色のみに依存しないよう記号も併用。訪問拒否(×)を最優先、次に空き家(空)
   function markerLabel(m) {
     if (m.doNotVisit) return { text: '×', color: '#ffffff', fontWeight: 'bold', fontSize: '15px' };
+    if (m.status === STATUS.VACANT) return { text: '空', color: '#ffffff', fontWeight: 'bold', fontSize: '12px' };
     return null;
   }
 

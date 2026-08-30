@@ -17,9 +17,9 @@ var CONFIG = {
   VISITS_HEADER: ['marker_id', 'timestamp', 'recorded_by', 'result', 'memo'],
 
   // 状態 enum(markers.status)。フェーズ1は未訪問/会えた の2値
-  STATUS: { NOT_VISITED: 'not_visited', MET: 'met' },
-  // 訪問結果 enum(visits.result)。フェーズ1は met のみ(将来の追加に備え enum 化)
-  RESULT: { MET: 'met' },
+  STATUS: { NOT_VISITED: 'not_visited', MET: 'met', VACANT: 'vacant' },
+  // 訪問結果 enum(visits.result)。会えた(met) / 空き家(vacant)
+  RESULT: { MET: 'met', VACANT: 'vacant' },
 
   // Script Properties キー名
   PROP_KEYS: { MAPS_API_KEY: 'MAPS_API_KEY', SPREADSHEET_ID: 'SPREADSHEET_ID' },

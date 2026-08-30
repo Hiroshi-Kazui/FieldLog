@@ -63,7 +63,7 @@ src/
 | B | name | string | 表示名 |
 | C | lat | number | 緯度 |
 | D | lng | number | 経度 |
-| E | status | enum | `not_visited` / `met`(会えた)。config.js の enum と一致 |
+| E | status | enum | `not_visited` / `met`(会えた) / `vacant`(空き家)。config.js の enum と一致 |
 | F | do_not_visit | boolean | 訪問拒否フラグ(TRUE/FALSE)。status と独立して管理(会えた家でも別途フラグ可) |
 
 ### visits シート(訪問記録・追記専用)
@@ -73,11 +73,11 @@ src/
 | A | marker_id | string | markers.id への参照 |
 | B | timestamp | Date | サーバー側で `new Date()`(クライアント時刻を信用しない) |
 | C | recorded_by | string | `Session.getActiveUser().getEmail()`。実行=デプロイ者本人＋個人Gアカウント利用者では空になる(フェーズ1は空を許容・計画書§6) |
-| D | result | enum | フェーズ1は `met`(会えた)のみ。config.js に定義して一元管理(将来の選択肢追加に備える) |
+| D | result | enum | `met`(会えた) / `vacant`(空き家)。config.js に定義して一元管理 |
 | E | memo | string | 自由記述。**クライアント表示時は必ず textContent で扱う(XSS)** |
 
 - visits は追記専用(append-only)。更新・削除はフェーズ1では作らない。
-- marker の status 更新（`met` への遷移）は「会えた記録の保存」に付随して repository 内で同一ロック内に行う。
+- marker の status 更新（`met`/`vacant` への遷移）は記録の保存に付随して repository 内で同一ロック内に行う。
 - `do_not_visit` フラグのトグルは status とは独立した更新。visits への追記は伴わず、markers 行を同一ロック内で更新する。
 
 ---

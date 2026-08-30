@@ -1,14 +1,17 @@
 <script>
   /**
    * ボトムシート型 記録入力モーダル。
+   * 記録ボタンは ◯(会えた=met) / 空(空き家=vacant) の2つ。× は家単位の訪問拒否フラグ。
    * ユーザー由来の文字列(name / memo / 状態表示)は textContent のみで反映する(XSS対策)。
-   * 通信中は両操作を disabled(二重送信・相互干渉防止)、失敗時はリトライ導線を出す。
+   * 通信中は全操作を disabled(二重送信・相互干渉防止)、失敗時はリトライ導線を出す。
    */
   var currentMarker = null;
   var busy = false;
 
   function statusText(m) {
-    var base = m.status === STATUS.MET ? '会えた' : '未訪問';
+    var base = m.status === STATUS.MET ? '会えた'
+      : m.status === STATUS.VACANT ? '空き家'
+      : '未訪問';
     return '状態: ' + base + (m.doNotVisit ? ' / 訪問拒否' : '');
   }
 
@@ -21,6 +24,7 @@
   function setBusy(on) {
     busy = on;
     document.getElementById('btn-met').disabled = on;
+    document.getElementById('btn-vacant').disabled = on;
     document.getElementById('chk-refusal').disabled = on;
   }
 
@@ -38,6 +42,7 @@
     document.getElementById('chk-refusal').checked = !!m.doNotVisit;
     document.getElementById('chk-refusal').disabled = false;
     document.getElementById('btn-met').disabled = false;
+    document.getElementById('btn-vacant').disabled = false;
     setMsg('', '');
     showSheet(true);
     document.getElementById('btn-met').focus();
@@ -53,12 +58,13 @@
     currentMarker = null;
   }
 
-  function recordMet() {
+  // result: STATUS.MET(会えた) または STATUS.VACANT(空き家)
+  function record(result) {
     if (!currentMarker || busy) return;
     setBusy(true);
     setMsg('保存中…', '');
     var memo = document.getElementById('memo').value;
-    callServer('recordVisit', { markerId: currentMarker.id, memo: memo })
+    callServer('recordVisit', { markerId: currentMarker.id, memo: memo, result: result })
       .then(function (res) {
         currentMarker.status = res.status;
         refreshMarker({ id: res.markerId, status: res.status });
@@ -94,7 +100,8 @@
   }
 
   document.addEventListener('DOMContentLoaded', function () {
-    document.getElementById('btn-met').addEventListener('click', recordMet);
+    document.getElementById('btn-met').addEventListener('click', function () { record(STATUS.MET); });
+    document.getElementById('btn-vacant').addEventListener('click', function () { record(STATUS.VACANT); });
     document.getElementById('chk-refusal').addEventListener('change', toggleRefusal);
     document.getElementById('sheet-close').addEventListener('click', closeSheet);
     document.getElementById('sheet-backdrop').addEventListener('click', closeSheet);

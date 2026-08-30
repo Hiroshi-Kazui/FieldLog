@@ -52,6 +52,7 @@ function buildVisitRecord_(input) {
   var memo = input.memo == null ? '' : String(input.memo);
   return {
     markerId: String(input.markerId),
+    result: input.result,
     // 無害化で先頭 ' が付いても上限を超えないよう再スライス
     memo: neutralizeFormula_(memo.slice(0, CONFIG.MEMO_MAX_LEN)).slice(0, CONFIG.MEMO_MAX_LEN),
   };
