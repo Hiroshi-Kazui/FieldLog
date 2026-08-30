@@ -1,0 +1,16 @@
+# clasp — スクリプトIDと紐付くローカル設定。リポジトリには含めない
+.clasp.json
+
+# 認証情報(通常はホームディレクトリだが念のため)
+.clasprc.json
+
+# Node
+node_modules/
+
+# OS / エディタ
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ローカル設定(チーム共有しない個人設定)
+.claude/settings.local.json
