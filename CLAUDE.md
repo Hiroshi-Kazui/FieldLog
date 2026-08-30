@@ -61,6 +61,7 @@ Anthropic 推奨の3層構成。指針は本 CLAUDE.md と docs、専門判断�
 | 指針 | `CLAUDE.md` / `docs/` | 規約・アーキテクチャ・要件の正典 |
 | 専門役割 | `.claude/agents/*` | 設計・4観点レビュー(read-only) |
 | 強制 | `.claude/settings.json` + `.claude/hooks/*.js` | セキュリティ非交渉の機械チェック |
+| ワークフロー | `.claude/commands/*` + `.claude/skills/*` | 決定論的な多段手順(`/review-gate`, `gas-build`) |
 
 ### hooks(Node製・jq非依存、`settings.json` で配線)
 
@@ -69,3 +70,9 @@ Anthropic 推奨の3層構成。指針は本 CLAUDE.md と docs、専門判断�
 - `remind-clasp-push.js` (PreToolUse Bash|PowerShell): **助言** — `clasp push` 前に `/review-gate` を促す
 
 hooks は permissions モードに依らず発火する。強制チェックの追加・変更はこの層で行う。
+
+### skills
+
+- `gas-build` (`.claude/skills/gas-build/`): 実装反映ワークフロー。src/ 変更を `/review-gate` 通過 → `clasp push` → 手動デプロイ手順(STEP5-7)の引き継ぎまで一手順で流す。「ビルドして」「反映して」等で起動。
+
+実装そのものは Anthropic の simplicity-first に従いメインループが行う(逐次依存の単一ビルドのため、専用の実装エージェントは置かない)。
