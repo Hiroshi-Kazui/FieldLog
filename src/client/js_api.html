@@ -9,10 +9,16 @@
     timeoutMs = timeoutMs || 15000;
     return new Promise(function (resolve, reject) {
       var settled = false;
+      // e.code: 'TIMEOUT' / 'NETWORK'(届いたか不明) またはサーバーのエラーコード(届いて処理された)
+      function fail(message, code) {
+        var e = new Error(message);
+        e.code = code;
+        reject(e);
+      }
       var timer = setTimeout(function () {
         if (settled) return;
         settled = true;
-        reject(new Error('通信がタイムアウトしました'));
+        fail('通信がタイムアウトしました', 'TIMEOUT');
       }, timeoutMs);
 
       function done() { settled = true; clearTimeout(timer); }
@@ -22,14 +28,48 @@
           if (settled) return;
           done();
           if (res && res.ok) resolve(res.data);
-          else reject(new Error(res && res.error ? res.error.message : '処理に失敗しました'));
+          else fail(res && res.error ? res.error.message : '処理に失敗しました', res && res.error ? res.error.code : 'INTERNAL');
         })
         .withFailureHandler(function (err) {
           if (settled) return;
           done();
-          reject(new Error(err && err.message ? err.message : '通信に失敗しました'));
+          fail(err && err.message ? err.message : '通信に失敗しました', 'NETWORK');
         })
         [fn](arg);
     });
+  }
+
+  /** 通信が相手に届いたか分からない失敗か(タイムアウト・通信断)。 */
+  function isUncertainFailure(e) {
+    return !!e && (e.code === 'TIMEOUT' || e.code === 'NETWORK');
+  }
+
+  // ---------- 画面上部に固定表示する通知(どこまでスクロールしていても見える) ----------
+  var toastTimer = null;
+  /**
+   * kind: 'success' / '' は約3秒で消える。'error' と 'notice'(重要な案内) はタップするまで残る。
+   * action = { label, fn } を渡すと、通知の中に操作ボタンを出す。
+   */
+  function showToast(text, kind, action) {
+    var el = document.getElementById('toast');
+    if (!el) return;
+    clearTimeout(toastTimer);
+    var sticky = kind === 'error' || kind === 'notice';
+    el.textContent = sticky ? text + '（タップで閉じる）' : text; // textContent 固定(XSS対策)
+    if (action) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'toast-action';
+      b.textContent = action.label;
+      b.addEventListener('click', function (e) {
+        e.stopPropagation();
+        el.hidden = true;
+        action.fn();
+      });
+      el.appendChild(b);
+    }
+    el.className = 'toast' + (kind ? ' ' + kind : '');
+    el.hidden = false;
+    if (!sticky) toastTimer = setTimeout(function () { el.hidden = true; }, 3000);
   }
 </script>

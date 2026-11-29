@@ -1,0 +1,697 @@
+<script>
+  /**
+   * 建物の追加・編集。
+   * - 位置決めモード: 画面中央の十字に地図を合わせて「ここに決定」。補助として「現在地へ」
+   * - 建物エディタ: 作成(名称・種別・フロアごとの部屋番号) /
+   *   編集(名称・種別・位置・部屋の追加/修正/削除・フロアの追加・建物の削除)
+   * - 変更はすべて submitChange(変更要求)で送る。request_id は操作を始めたときに作り、
+   *   同じ操作の再送(失敗後のやり直し)では同じ id を使う(サーバー側で二重登録を防ぐ)
+   * ユーザー由来の文字列は textContent / value / createElement のみで扱う(XSS対策)。
+   */
+  var placeCtx = null;  // { mode:'create' } | { mode:'move', buildingId }
+  var editorCtx = null; // 作成: { mode:'create', lat, lng, name, kind, floors:[{floor, labels}] }
+                        // 編集: { mode:'edit', buildingId, extraFloors:[], newRooms:{ floor: label },
+                        //        drafts:{ name, units:{ unitId: { label, floor } } } }(未保存の入力。再描画で消さない)
+  var editorBusy = false;
+  var pendingRequestIds = {}; // 操作キー -> request_id
+  var focusAfterRender = null; // 再描画後にフォーカスする入力欄のキー
+  var suggestAfterRender = null; // その欄に例示として出す次の部屋番号
+
+  // ---------- 共通 ----------
+
+  function newRequestId() {
+    var bytes = new Uint8Array(16);
+    var c = window.crypto || window.msCrypto;
+    if (c && c.getRandomValues) {
+      c.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+  }
+
+  /** 変更要求を送り、結果の建物を地図に反映する(削除なら取り除く)。 */
+  function sendChange(type, payload) {
+    var key = type + ':' + JSON.stringify(payload);
+    if (!pendingRequestIds[key]) pendingRequestIds[key] = newRequestId();
+    return callServer('submitChange', { type: type, requestId: pendingRequestIds[key], payload: payload })
+      .then(function (res) {
+        delete pendingRequestIds[key];
+        if (res.building) {
+          upsertBuilding(res.building);
+          // 選んでいる区域の外(別の小区域・大区域)に入った場合は知らせる。地図からは外れる
+          if (!isBuildingInSelection(res.building)) {
+            var nb = res.building;
+            var where = areaById(nb.subareaId);
+            var parent = areaById(nb.areaId);
+            showToast('「' + (parent ? parent.name : '') + ' › ' + (where ? where.name : '') + '」に登録されました（今の表示の外です）', 'notice', {
+              label: 'その区域を表示',
+              fn: function () { selectArea(nb.areaId, nb.subareaId); },
+            });
+          }
+        } else {
+          removeBuilding(res.buildingId);
+        }
+        if (res.status !== CHANGE_STATUS.APPLIED) showToast('変更を受け付けました（承認待ちです）', 'success');
+        return res;
+      }, function (e) {
+        // 届いたか分からない失敗(タイムアウト・通信断)のときだけ、やり直しで同じ request_id を使う
+        if (!isUncertainFailure(e)) delete pendingRequestIds[key];
+        throw e;
+      });
+  }
+
+  function round6(n) {
+    return Math.round(n * 1e6) / 1e6;
+  }
+
+  /** 2点間の距離(m)。 */
+  function distanceM(lat1, lng1, lat2, lng2) {
+    var R = 6371000;
+    var toRad = Math.PI / 180;
+    var dLat = (lat2 - lat1) * toRad;
+    var dLng = (lng2 - lng1) * toRad;
+    var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function nearestBuilding(lat, lng, exceptId) {
+    var best = null;
+    Object.keys(gBuildings).forEach(function (id) {
+      if (id === exceptId) return;
+      var b = gBuildings[id].data;
+      var d = distanceM(lat, lng, b.lat, b.lng);
+      if (!best || d < best.d) best = { b: b, d: d };
+    });
+    return best;
+  }
+
+  function mk(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+
+  function mkBtn(text, cls, onClick) {
+    var b = mk('button', 'btn ' + cls, text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function mkTextInput(value, maxLen, ariaLabel, placeholder, focusKey) {
+    var inp = document.createElement('input');
+    inp.type = 'text';
+    inp.value = value || '';
+    inp.maxLength = maxLen;
+    inp.autocomplete = 'off';
+    inp.setAttribute('aria-label', ariaLabel);
+    if (placeholder) inp.placeholder = placeholder;
+    if (focusKey && focusKey === focusAfterRender) {
+      setTimeout(function () { inp.focus(); }, 0);
+    }
+    return inp;
+  }
+
+  // ---------- 位置決めモード ----------
+
+  function setPlacementUi(on, bannerText) {
+    $('area-chip').hidden = on; // 位置決めの途中で区域を切り替えないように
+    $('crosshair').hidden = !on;
+    $('place-banner').hidden = !on;
+    $('place-bar').hidden = !on;
+    $('fab-add').hidden = on;
+    if (on) {
+      $('place-banner').textContent = bannerText;
+      $('place-locate').hidden = !('geolocation' in navigator);
+    }
+  }
+
+  function startPlacement(ctx) {
+    if (!gMap) return;
+    placeCtx = ctx;
+    gMode = 'place';
+    showSheet(null);
+    if (ctx.mode === 'move') {
+      var b = latestBuilding(ctx.buildingId);
+      if (b) gMap.panTo({ lat: b.lat, lng: b.lng });
+      if (gMap.getZoom() < 18) gMap.setZoom(18);
+    } else if (gMap.getZoom() < 17) {
+      gMap.setZoom(17);
+    }
+    setPlacementUi(true, ctx.mode === 'move'
+      ? '地図を動かして、十字を新しい位置に合わせてください'
+      : '地図を動かして、十字を建物に合わせてください');
+  }
+
+  function endPlacement() {
+    placeCtx = null;
+    gMode = 'normal';
+    setPlacementUi(false);
+  }
+
+  function cancelPlacement() {
+    var ctx = placeCtx;
+    endPlacement();
+    if (ctx && ctx.mode === 'recreate' && editorCtx) {
+      renderEditor();
+      showSheet('editor-sheet');
+      return;
+    }
+    if (ctx && ctx.mode === 'move') {
+      var b = latestBuilding(ctx.buildingId);
+      if (b) openEditor(b);
+    }
+  }
+
+  function confirmPlacement() {
+    if (!placeCtx) return;
+    var c = gMap.getCenter();
+    var lat = round6(c.lat());
+    var lng = round6(c.lng());
+    // 読み込み済みの小区域で事前に確かめる(決定はサーバー。別の大区域の小区域ならサーバーが受け付ける)
+    if (!subareaAt(lat, lng)) {
+      var cur = gSel ? areaById(gSel.areaId) : null;
+      var go = confirm('この位置は「' + (cur ? cur.name : '選んでいる大区域') + '」の小区域の外です。\n' +
+        'ほかの大区域の小区域なら登録できますが、どの区域にも入っていない場所には登録できません。\n\n' +
+        '［OK］このまま進む　［キャンセル］位置を直す');
+      if (!go) return;
+    }
+    var near = nearestBuilding(lat, lng, placeCtx.buildingId);
+    if (near && near.d <= LIMITS.duplicateWarnM) {
+      var ok = confirm('約' + Math.max(1, Math.round(near.d)) + 'm 以内に「' + buildingTitle(near.b) + '」があります。\n' +
+        '同じ建物を重複して登録していませんか？\n\nこのまま進めますか？');
+      if (!ok) return;
+    }
+    var ctx = placeCtx;
+    endPlacement();
+    if (ctx.mode === 'create') openCreateEditor(lat, lng);
+    else if (ctx.mode === 'recreate') resumeCreateEditor(lat, lng);
+    else moveBuilding(ctx.buildingId, lat, lng);
+  }
+
+  function locateMe() {
+    var banner = $('place-banner');
+    banner.textContent = '現在地を取得中…';
+    navigator.geolocation.getCurrentPosition(function (pos) {
+      gMap.panTo({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+      if (gMap.getZoom() < 18) gMap.setZoom(18);
+      banner.textContent = '十字を建物に合わせて「ここに決定」を押してください';
+    }, function () {
+      banner.textContent = '現在地を取得できませんでした。地図を動かして合わせてください';
+    }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
+  }
+
+  // ---------- エディタ共通 ----------
+
+  function setEditorMsg(text, kind, noToast) {
+    var el = $('editor-msg');
+    el.textContent = text;
+    el.className = 'sheet-msg' + (kind ? ' ' + kind : '');
+    // エディタ下端は画面外になりやすいので、結果は画面上部の通知にも出す
+    if (text && kind && !noToast) showToast(text, kind);
+  }
+
+  function setEditorBusy(on) {
+    editorBusy = on;
+    Array.prototype.forEach.call($('editor-body').querySelectorAll('button, input'), function (el) {
+      el.disabled = on;
+    });
+  }
+
+  /** 通信を伴う操作。実行中は全操作を止め、失敗時はメッセージを出して再操作できるようにする。 */
+  function runOp(promiseFn, successText, after) {
+    if (editorBusy) return;
+    setEditorBusy(true);
+    setEditorMsg('保存中…', '');
+    showToast('保存中…', '');
+    promiseFn()
+      .then(function (res) {
+        editorBusy = false;
+        try {
+          if (after) after(res);
+        } catch (err) {
+          // 保存は成功している。画面の更新だけ失敗したので、保存失敗とは別に伝える
+          setEditorMsg(successText + '（画面の更新に失敗しました。地図を再読み込みしてください）', 'error');
+          return;
+        }
+        // 表示の外に登録された通知(sendChange が出す)を上書きしない
+        var outside = res && res.building && !isBuildingInSelection(res.building);
+        setEditorMsg(successText, 'success', outside);
+      })
+      .catch(function (e) {
+        setEditorBusy(false);
+        // 届いたか分からない失敗: 同じ操作を押し直せば同じ request_id で送るので二重にはならない
+        setEditorMsg(isUncertainFailure(e)
+          ? '保存できたか確認できませんでした。画面を閉じずに、同じボタンをもう一度押してください（二重には登録されません）。'
+          : '保存できませんでした: ' + e.message, 'error');
+      });
+  }
+
+  function isCreateDirty() {
+    var ctx = editorCtx;
+    if (!ctx || ctx.mode !== 'create') return false;
+    if (ctx.name.trim()) return true;
+    return ctx.kind === KIND.APARTMENT && ctx.floors.some(function (f) {
+      return f.labels.some(function (v) { return v.trim(); });
+    });
+  }
+
+  /** 編集画面で、まだ保存していない入力があるか。 */
+  function isEditDirty() {
+    var ctx = editorCtx;
+    if (!ctx || ctx.mode !== 'edit') return false;
+    var b = latestBuilding(ctx.buildingId);
+    if (!b) return false;
+    if (ctx.drafts.name !== undefined && ctx.drafts.name.trim() !== b.name) return true;
+    var unitDirty = b.units.some(function (u) {
+      var d = ctx.drafts.units[u.id];
+      return d && ((d.label !== undefined && d.label.trim() !== u.label) || (d.floor !== undefined && Number(d.floor) !== u.floor));
+    });
+    if (unitDirty) return true;
+    return Object.keys(ctx.newRooms).some(function (k) { return String(ctx.newRooms[k]).trim(); });
+  }
+
+  /** 未保存の入力があれば確認する。進めてよければ true。 */
+  function confirmDiscardEdits() {
+    if (!isCreateDirty() && !isEditDirty()) return true;
+    return confirm('保存していない入力があります。破棄してよろしいですか？');
+  }
+
+  function closeEditor() {
+    if (editorBusy || !confirmDiscardEdits()) return;
+    editorCtx = null;
+    showSheet(null);
+  }
+
+  function openCreateEditor(lat, lng) {
+    editorCtx = { mode: 'create', lat: lat, lng: lng, name: '', kind: KIND.HOUSE, floors: [{ floor: 1, labels: [''] }] };
+    pendingRequestIds = {};
+    focusAfterRender = 'name';
+    renderEditor();
+    setEditorMsg('', '');
+    showSheet('editor-sheet');
+  }
+
+  /** 新規作成の途中で選び直した位置を反映して、入力内容を残したままエディタに戻る。 */
+  function resumeCreateEditor(lat, lng) {
+    if (!editorCtx || editorCtx.mode !== 'create') { openCreateEditor(lat, lng); return; }
+    editorCtx.lat = lat;
+    editorCtx.lng = lng;
+    pendingRequestIds = {};
+    renderEditor();
+    setEditorMsg('位置を選び直しました。', 'success');
+    showSheet('editor-sheet');
+  }
+
+  function openEditor(b) {
+    editorCtx = { mode: 'edit', buildingId: b.id, extraFloors: [], newRooms: {}, drafts: { units: {} } };
+    pendingRequestIds = {};
+    focusAfterRender = null;
+    renderEditor();
+    setEditorMsg('', '');
+    showSheet('editor-sheet');
+  }
+
+  function renderEditor() {
+    var body = $('editor-body');
+    clearChildren(body);
+    if (!editorCtx) return;
+    if (editorCtx.mode === 'create') renderCreate(body);
+    else renderEdit(body);
+    focusAfterRender = null;
+    suggestAfterRender = null;
+  }
+
+  function kindName(kind) {
+    return kind === KIND.APARTMENT ? '集合住宅' : '一戸建て';
+  }
+
+  // ---------- 作成 ----------
+
+  function focusKeyOf(floor, i) {
+    return 'c:' + floor + ':' + i;
+  }
+
+  function countCreateRooms() {
+    return editorCtx.floors.reduce(function (n, f) { return n + f.labels.length; }, 0);
+  }
+
+  function renderCreate(body) {
+    var ctx = editorCtx;
+    $('editor-title').textContent = '建物を追加';
+
+    var sec = mk('div', 'ed-section');
+    var lab = mk('label', 'ed-label', '名称（任意）');
+    var name = mkTextInput(ctx.name, LIMITS.nameMaxLen, '建物の名称', '例: ○○ハイツ', 'name');
+    name.id = 'ed-name';
+    lab.htmlFor = 'ed-name';
+    name.addEventListener('input', function () { ctx.name = name.value; });
+    sec.appendChild(lab);
+    sec.appendChild(name);
+    sec.appendChild(mk('p', 'ed-note', '居住者の氏名は入れないでください（全員に表示されます）'));
+    body.appendChild(sec);
+
+    var ksec = mk('div', 'ed-section');
+    ksec.appendChild(mk('span', 'ed-label', '種別'));
+    var row = mk('div', 'radio-row');
+    [KIND.HOUSE, KIND.APARTMENT].forEach(function (k) {
+      var l = document.createElement('label');
+      var r = document.createElement('input');
+      r.type = 'radio';
+      r.name = 'ed-kind';
+      r.value = k;
+      r.checked = ctx.kind === k;
+      r.addEventListener('change', function () {
+        if (!r.checked) return;
+        ctx.kind = k;
+        renderEditor();
+      });
+      l.appendChild(r);
+      l.appendChild(document.createTextNode(kindName(k)));
+      row.appendChild(l);
+    });
+    ksec.appendChild(row);
+    body.appendChild(ksec);
+
+    if (ctx.kind === KIND.APARTMENT) renderCreateFloors(body);
+
+    var psec = mk('div', 'ed-section');
+    psec.appendChild(mkBtn('位置を選び直す', 'btn-ghost' + (ctx.outOfArea ? ' btn-attention' : ''), function () {
+      if (editorBusy) return;
+      startPlacement({ mode: 'recreate' });
+      gMap.panTo({ lat: ctx.lat, lng: ctx.lng });
+    }));
+    body.appendChild(psec);
+
+    var actions = mk('div', 'row-actions');
+    actions.appendChild(mkBtn('キャンセル', 'btn-ghost', closeEditor));
+    actions.appendChild(mkBtn('保存', 'btn-primary', saveCreate));
+    body.appendChild(actions);
+  }
+
+  function renderCreateFloors(body) {
+    var ctx = editorCtx;
+    var full = countCreateRooms() >= LIMITS.unitMax;
+    var maxFloor = ctx.floors.reduce(function (m, f) { return Math.max(m, f.floor); }, 0);
+    var sec = mk('div', 'ed-section');
+    sec.appendChild(mk('span', 'ed-label', '部屋（フロアごとに部屋番号を入れてください）'));
+    ctx.floors.forEach(function (f) {
+      sec.appendChild(mk('h3', 'floor-head', f.floor + '階'));
+      f.labels.forEach(function (v, i) {
+        var r = mk('div', 'ed-row');
+        var key = focusKeyOf(f.floor, i);
+        var inp = mkTextInput(v, LIMITS.labelMaxLen, f.floor + '階の部屋番号',
+          '例: ' + (key === focusAfterRender && suggestAfterRender ? suggestAfterRender : f.floor + '01'), key);
+        inp.addEventListener('input', function () { f.labels[i] = inp.value; });
+        // 改行(次へ)キーで次の番号の欄を作る(101 → 102)。部屋の多い建物を少ない操作で登録するため
+        inp.enterKeyHint = 'next';
+        inp.addEventListener('keydown', function (e) {
+          if (e.key !== 'Enter' || e.isComposing) return;
+          e.preventDefault();
+          if (countCreateRooms() >= LIMITS.unitMax) return;
+          var v = inp.value.trim();
+          // 次の番号は入力済みにせず例示(placeholder)で見せる。押し忘れの余分な部屋が登録されないように
+          f.labels.splice(i + 1, 0, '');
+          focusAfterRender = focusKeyOf(f.floor, i + 1);
+          if (/^[0-9]+$/.test(v)) suggestAfterRender = String(Number(v) + 1);
+          renderEditor();
+        });
+        var del = mkBtn('×', 'btn-ghost btn-sm', function () {
+          f.labels.splice(i, 1);
+          renderEditor();
+        });
+        del.setAttribute('aria-label', f.floor + '階の部屋の入力欄を消す');
+        r.appendChild(inp);
+        r.appendChild(del);
+        sec.appendChild(r);
+      });
+      var add = mkBtn('＋ ' + f.floor + '階に部屋を追加', 'btn-ghost', function () {
+        f.labels.push('');
+        focusAfterRender = 'c:' + f.floor + ':' + (f.labels.length - 1);
+        renderEditor();
+      });
+      add.disabled = full;
+      sec.appendChild(add);
+    });
+    var addFloor = mkBtn('＋ フロアを追加', 'btn-ghost', function () {
+      ctx.floors.push({ floor: maxFloor + 1, labels: [''] });
+      focusAfterRender = 'c:' + (maxFloor + 1) + ':0';
+      renderEditor();
+    });
+    addFloor.disabled = full || maxFloor >= LIMITS.floorMax;
+    sec.appendChild(addFloor);
+    sec.appendChild(mk('p', 'ed-note', '部屋は' + LIMITS.unitMax + 'まで登録できます（現在 ' + countCreateRooms() +
+      '）。番号を入れて改行すると、次の番号の欄ができます。部屋は後から追加・修正もできます。'));
+    body.appendChild(sec);
+  }
+
+  /** 作成フォームの部屋を集める。空欄・重複があればエラー文を返す。 */
+  function collectCreateUnits() {
+    var units = [];
+    var seen = {};
+    var floors = editorCtx.floors;
+    for (var i = 0; i < floors.length; i++) {
+      for (var j = 0; j < floors[i].labels.length; j++) {
+        var t = floors[i].labels[j].trim();
+        if (!t) return { error: '部屋番号が空の欄があります（' + floors[i].floor + '階）。入力するか × で消してください。' };
+        if (seen[t]) return { error: '部屋番号「' + t + '」が重複しています。' };
+        seen[t] = true;
+        units.push({ floor: floors[i].floor, label: t });
+      }
+    }
+    return { units: units };
+  }
+
+  function saveCreate() {
+    var ctx = editorCtx;
+    var payload = { name: ctx.name.trim(), kind: ctx.kind, lat: ctx.lat, lng: ctx.lng };
+    if (ctx.kind === KIND.APARTMENT) {
+      var r = collectCreateUnits();
+      if (r.error) { setEditorMsg(r.error, 'error'); return; }
+      payload.units = r.units;
+    }
+    ctx.outOfArea = false;
+    runOp(function () {
+      return sendChange(CHANGE_TYPE.BUILDING_CREATE, payload).catch(function (e) {
+        // 区域の外: 入力内容は残し、「位置を選び直す」を目立たせる
+        if (e.code === 'OUT_OF_AREA' && editorCtx === ctx) {
+          ctx.outOfArea = true;
+          renderEditor();
+          e.message += '（下の「位置を選び直す」で位置を直せます。入力した内容は残ります）';
+        }
+        throw e;
+      });
+    }, '登録しました', function (res) {
+      editorCtx = null;
+      // 表示の外に登録した建物は地図に出ないので、記録シートは開かずに閉じる(通知から表示を切り替えられる)
+      if (res.building && isBuildingInSelection(res.building)) openBuilding(res.building);
+      else showSheet(null);
+    });
+  }
+
+  // ---------- 編集 ----------
+
+  function renderEdit(body) {
+    var ctx = editorCtx;
+    var b = latestBuilding(ctx.buildingId);
+    if (!b) {
+      $('editor-title').textContent = '建物を編集';
+      body.appendChild(mk('p', 'empty-note', 'この建物は削除されています。'));
+      body.appendChild(mkBtn('閉じる', 'btn-ghost', closeEditor));
+      return;
+    }
+    $('editor-title').textContent = '建物を編集: ' + buildingTitle(b);
+    var isApt = b.kind === KIND.APARTMENT;
+
+    // 名称
+    var nsec = mk('div', 'ed-section');
+    var nlab = mk('label', 'ed-label', '名称');
+    var name = mkTextInput(ctx.drafts.name !== undefined ? ctx.drafts.name : b.name, LIMITS.nameMaxLen, '建物の名称', '例: ○○ハイツ');
+    name.id = 'ed-name';
+    nlab.htmlFor = 'ed-name';
+    name.addEventListener('input', function () { ctx.drafts.name = name.value; });
+    var nrow = mk('div', 'ed-row');
+    nrow.appendChild(name);
+    nrow.appendChild(mkBtn('保存', 'btn-ghost btn-sm', function () {
+      var v = name.value.trim();
+      if (v === b.name) { setEditorMsg('', ''); showToast('名称は変わっていません。', ''); return; }
+      runOp(function () { return sendChange(CHANGE_TYPE.BUILDING_UPDATE, { buildingId: b.id, name: v }); },
+        '名称を保存しました', function () { delete ctx.drafts.name; renderEditor(); });
+    }));
+    nsec.appendChild(nlab);
+    nsec.appendChild(nrow);
+    nsec.appendChild(mk('p', 'ed-note', '居住者の氏名は入れないでください（全員に表示されます）'));
+    body.appendChild(nsec);
+
+    // 種別
+    var ksec = mk('div', 'ed-section');
+    ksec.appendChild(mk('span', 'ed-label', '種別: ' + kindName(b.kind)));
+    var toKind = isApt ? KIND.HOUSE : KIND.APARTMENT;
+    ksec.appendChild(mkBtn(kindName(toKind) + 'に変更', 'btn-ghost', function () {
+      if (isApt && b.units.length > 1) {
+        setEditorMsg('部屋が2つ以上あるため一戸建てにできません。先に部屋を1つ以下に減らしてください。', 'error');
+        return;
+      }
+      if (!confirm('「' + buildingTitle(b) + '」を' + kindName(toKind) + 'に変更しますか？')) return;
+      runOp(function () { return sendChange(CHANGE_TYPE.BUILDING_UPDATE, { buildingId: b.id, kind: toKind }); },
+        '種別を変更しました', renderEditor);
+    }));
+    body.appendChild(ksec);
+
+    // 位置
+    var psec = mk('div', 'ed-section');
+    psec.appendChild(mkBtn('位置を移動', 'btn-ghost', function () {
+      if (editorBusy || !confirmDiscardEdits()) return;
+      editorCtx = null;
+      startPlacement({ mode: 'move', buildingId: b.id });
+    }));
+    body.appendChild(psec);
+
+    // 部屋(集合住宅のみ)
+    if (isApt) renderEditUnits(body, b);
+
+    // 建物の削除
+    var dsec = mk('div', 'ed-section ed-danger-zone');
+    dsec.appendChild(mkBtn('この建物を削除', 'btn-danger', function () {
+      if (!confirm('「' + buildingTitle(b) + '」を削除しますか？\n地図から消えます（これまでの記録は残ります）。')) return;
+      runOp(function () { return sendChange(CHANGE_TYPE.BUILDING_DELETE, { buildingId: b.id }); }, '削除しました',
+        function () { editorCtx = null; showSheet(null); });
+    }));
+    body.appendChild(dsec);
+
+    var actions = mk('div', 'row-actions');
+    actions.appendChild(mkBtn('戻る', 'btn-ghost', function () {
+      if (editorBusy || !confirmDiscardEdits()) return;
+      var lb = latestBuilding(b.id);
+      editorCtx = null;
+      if (lb) openBuilding(lb);
+      else showSheet(null);
+    }));
+    body.appendChild(actions);
+  }
+
+  function renderEditUnits(body, b) {
+    var ctx = editorCtx;
+    var sec = mk('div', 'ed-section');
+    sec.appendChild(mk('span', 'ed-label', '部屋（部屋番号・フロアの修正、追加、削除）'));
+
+    var floors = {};
+    b.units.forEach(function (u) { (floors[u.floor] = floors[u.floor] || []).push(u); });
+    ctx.extraFloors.forEach(function (f) { floors[f] = floors[f] || []; });
+    var floorNums = Object.keys(floors).map(Number).sort(function (x, y) { return x - y; });
+    if (!floorNums.length) { floorNums = [1]; floors[1] = []; }
+    var full = b.units.length >= LIMITS.unitMax;
+
+    floorNums.forEach(function (fl) {
+      sec.appendChild(mk('h3', 'floor-head', fl + '階'));
+      sortUnits(floors[fl]).forEach(function (u) {
+        var r = mk('div', 'ed-row');
+        var d = ctx.drafts.units[u.id] || {};
+        var inp = mkTextInput(d.label !== undefined ? d.label : u.label, LIMITS.labelMaxLen, '部屋番号', '部屋番号');
+        inp.addEventListener('input', function () { (ctx.drafts.units[u.id] = ctx.drafts.units[u.id] || {}).label = inp.value; });
+        var fin = document.createElement('input');
+        fin.type = 'number';
+        fin.min = '1';
+        fin.max = String(LIMITS.floorMax);
+        fin.value = String(d.floor !== undefined ? d.floor : u.floor);
+        fin.addEventListener('input', function () { (ctx.drafts.units[u.id] = ctx.drafts.units[u.id] || {}).floor = fin.value; });
+        fin.inputMode = 'numeric';
+        fin.setAttribute('aria-label', '部屋「' + unitLabel(u) + '」のフロア');
+        r.appendChild(inp);
+        r.appendChild(fin);
+        r.appendChild(mk('span', 'ed-unit', '階'));
+        r.appendChild(mkBtn('保存', 'btn-ghost btn-sm', function () { saveUnit(b, u, inp.value, fin.value); }));
+        r.appendChild(mkBtn('削除', 'btn-danger btn-sm', function () { deleteUnit(b, u); }));
+        sec.appendChild(r);
+      });
+      var nr = mk('div', 'ed-row');
+      var ninp = mkTextInput(ctx.newRooms[fl] || '', LIMITS.labelMaxLen, fl + '階に追加する部屋番号', fl + '階に追加する部屋番号', 'n:' + fl);
+      ninp.addEventListener('input', function () { ctx.newRooms[fl] = ninp.value; });
+      var nadd = mkBtn('追加', 'btn-primary btn-sm', function () { addUnit(b, fl, ninp.value); });
+      ninp.disabled = full;
+      nadd.disabled = full;
+      nr.appendChild(ninp);
+      nr.appendChild(nadd);
+      sec.appendChild(nr);
+    });
+
+    var maxFloor = floorNums[floorNums.length - 1];
+    var af = mkBtn('＋ フロアを追加', 'btn-ghost', function () {
+      ctx.extraFloors.push(maxFloor + 1);
+      focusAfterRender = 'n:' + (maxFloor + 1);
+      renderEditor();
+    });
+    af.disabled = full || maxFloor >= LIMITS.floorMax;
+    sec.appendChild(af);
+    sec.appendChild(mk('p', 'ed-note', '部屋は' + LIMITS.unitMax + 'まで（現在 ' + b.units.length +
+      '）。追加した空のフロアは、部屋を追加すると保存されます。'));
+    body.appendChild(sec);
+  }
+
+  function hasLabel(b, label, exceptUnitId) {
+    return b.units.some(function (u) { return u.id !== exceptUnitId && u.label.trim() === label; });
+  }
+
+  function saveUnit(b, u, labelVal, floorVal) {
+    var label = labelVal.trim();
+    var floor = Number(floorVal);
+    if (!label) { setEditorMsg('部屋番号を入力してください。', 'error'); return; }
+    if (!(floor % 1 === 0 && floor >= 1 && floor <= LIMITS.floorMax)) {
+      setEditorMsg('フロアは1〜' + LIMITS.floorMax + 'の整数にしてください。', 'error');
+      return;
+    }
+    var payload = { buildingId: b.id, unitId: u.id };
+    if (label !== u.label) payload.label = label;
+    if (floor !== u.floor) payload.floor = floor;
+    if (payload.label === undefined && payload.floor === undefined) { setEditorMsg('', ''); showToast('変更はありません。', ''); return; }
+    if (payload.label !== undefined && hasLabel(b, label, u.id)) {
+      setEditorMsg('部屋番号「' + label + '」は既にあります。', 'error');
+      return;
+    }
+    runOp(function () { return sendChange(CHANGE_TYPE.UNIT_UPDATE, payload); }, '部屋を保存しました', function () {
+      if (editorCtx && editorCtx.drafts) delete editorCtx.drafts.units[u.id];
+      renderEditor();
+    });
+  }
+
+  function deleteUnit(b, u) {
+    if (!confirm('部屋「' + unitLabel(u) + '」を削除しますか？\n一覧から消えます（これまでの記録は残ります）。')) return;
+    runOp(function () { return sendChange(CHANGE_TYPE.UNIT_DELETE, { buildingId: b.id, unitId: u.id }); },
+      '部屋を削除しました', function () {
+        if (editorCtx && editorCtx.drafts) delete editorCtx.drafts.units[u.id];
+        renderEditor();
+      });
+  }
+
+  function addUnit(b, floor, val) {
+    var label = val.trim();
+    if (!label) { setEditorMsg('追加する部屋番号を入力してください。', 'error'); return; }
+    if (hasLabel(b, label, null)) { setEditorMsg('部屋番号「' + label + '」は既にあります。', 'error'); return; }
+    runOp(function () {
+      return sendChange(CHANGE_TYPE.UNIT_CREATE, { buildingId: b.id, units: [{ floor: floor, label: label }] });
+    }, '部屋を追加しました', function () {
+      if (!editorCtx) return;
+      delete editorCtx.newRooms[floor];
+      focusAfterRender = 'n:' + floor;
+      renderEditor();
+    });
+  }
+
+  function moveBuilding(id, lat, lng) {
+    var b = latestBuilding(id);
+    if (!b) return;
+    openEditor(b);
+    runOp(function () { return sendChange(CHANGE_TYPE.BUILDING_UPDATE, { buildingId: id, lat: lat, lng: lng }); },
+      '位置を移動しました', renderEditor);
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    $('fab-add').addEventListener('click', function () { startPlacement({ mode: 'create' }); });
+    $('place-ok').addEventListener('click', confirmPlacement);
+    $('place-cancel').addEventListener('click', cancelPlacement);
+    $('place-locate').addEventListener('click', locateMe);
+  });
+</script>

@@ -1,0 +1,390 @@
+<script>
+  /**
+   * 区域(会衆エリア > 大区域 > 小区域)の選択と表示。
+   * - 起動時に getAreas で区域の一覧を取り、前回選んだ区域(localStorage)があればその大区域の詳細を getAreaDetail で取る
+   * - 画面上部のチップに「大区域 › 小区域」を出し、タップで区域選択シートを開く
+   * - 選んだ区域の境界線を描き、地図をその区域に寄せる。建物は選んだ小区域(「全体」なら大区域)のものだけを表示する
+   * - 大区域を切り替えたときだけ通信する。小区域の切り替えは手元のデータを絞り込むだけ。地図は作り直さない(課金対策)
+   * 区域名は textContent / createElement でだけ表示する(XSS対策)。
+   */
+  var AREA_ALL = 'all';
+  var AREA_SEL_KEY = 'fl_area_sel_v1';
+  var gAreas = [];          // getAreas の結果(境界なし)
+  var gDetail = null;       // getAreaDetail の結果(選択中の大区域)
+  var gSel = null;          // { areaId, subareaId | 'all' }
+  var gAreaShapes = [];     // 描いた境界線(google.maps.Polygon)
+  var gDetailSeq = 0;       // 詳細の読み込みの通し番号(古い応答を捨てるため)
+
+  function areaById(id) {
+    return gAreas.filter(function (a) { return a.id === id; })[0] || null;
+  }
+
+  function areasOfLevel(level, parentId) {
+    return gAreas.filter(function (a) { return a.level === level && (parentId === undefined || a.parentId === parentId); });
+  }
+
+  function saveSelection() {
+    try { localStorage.setItem(AREA_SEL_KEY, JSON.stringify(gSel)); } catch (e) { /* 保存できない環境は無視 */ }
+  }
+
+  function loadSelection() {
+    try {
+      var v = JSON.parse(localStorage.getItem(AREA_SEL_KEY) || 'null');
+      return v && typeof v.areaId === 'string' && typeof v.subareaId === 'string' ? v : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // ---------- 読み込み ----------
+
+  /** 起動時: 区域の一覧 → 前回の区域の詳細。 */
+  function loadAreas() {
+    showLoading(true);
+    callServer('getAreas')
+      .then(function (data) {
+        gAreas = data.areas || [];
+        showLoading(false);
+        if (!areasOfLevel(LEVEL.AREA).length) {
+          showNoAreas();
+          return;
+        }
+        var saved = loadSelection();
+        var ok = saved && areaById(saved.areaId) &&
+          (saved.subareaId === AREA_ALL || (areaById(saved.subareaId) && areaById(saved.subareaId).parentId === saved.areaId));
+        if (ok) {
+          selectArea(saved.areaId, saved.subareaId);
+        } else {
+          try { localStorage.removeItem(AREA_SEL_KEY); } catch (e) { /* 無視 */ }
+          updateAreaChip();
+          openAreaPicker();
+        }
+      })
+      .catch(function (e) {
+        showFatal('区域の取得に失敗しました: ' + e.message, true, loadAreas);
+      });
+  }
+
+  function showNoAreas() {
+    gSel = null;
+    updateAreaChip();
+    $('fab-add').hidden = true;
+    var el = $('loading');
+    el.hidden = false;
+    el.textContent = IS_ADMIN
+      ? '区域がまだ登録されていません。「区域を編集」から会衆エリア・大区域・小区域を作成してください'
+      : '区域がまだ登録されていません。管理者が区域を作成するまでお待ちください';
+    if (typeof onAreasEmpty === 'function') onAreasEmpty();
+  }
+
+  /**
+   * 大区域の詳細(境界と建物)を取り直す。同じ大区域なら選択中の小区域を保つ。
+   * 失敗したら画面に出したうえで、呼び出し元にも失敗を返す(古いデータを最新と扱わないため)。
+   */
+  function loadAreaDetail(areaId, subareaId, after) {
+    var seq = ++gDetailSeq;
+    showLoading(true);
+    return callServer('getAreaDetail', { areaId: areaId })
+      .then(function (data) {
+        if (seq !== gDetailSeq) return; // 後から別の大区域を選んだ: 古い応答は捨てる
+        showLoading(false);
+        gDetail = data;
+        clearBuildings();
+        (data.buildings || []).forEach(upsertBuilding);
+        var subOk = subareaId === AREA_ALL || data.subareas.some(function (s) { return s.id === subareaId; });
+        if (!subOk) showToast('前回の小区域が見つからないため、大区域の全体を表示しています', 'notice');
+        gSel = { areaId: areaId, subareaId: subOk ? subareaId : AREA_ALL };
+        saveSelection();
+        drawAreaShapes();
+        applyBuildingFilter();
+        updateAreaChip();
+        $('fab-add').hidden = false;
+        maybeShowHint();
+        if (after) after();
+      })
+      .catch(function (e) {
+        if (seq !== gDetailSeq) throw e;
+        showLoading(false);
+        if (e.code === 'AREA_NOT_FOUND') {
+          // 区域が削除されていた: 記憶を消して選び直してもらう
+          try { localStorage.removeItem(AREA_SEL_KEY); } catch (er) { /* 無視 */ }
+          showToast('選んでいた区域が見つかりません。区域を選び直してください', 'error');
+          reloadAreaList(openAreaPicker).catch(function () { /* 通知済み */ });
+        } else {
+          showFatal('区域の読み込みに失敗しました: ' + e.message, true, function () {
+            loadAreaDetail(areaId, subareaId, after).catch(function () { /* 表示済み */ });
+          });
+        }
+        throw e;
+      });
+  }
+
+  /** 区域の一覧だけを取り直す(区域の編集後など)。 */
+  function reloadAreaList(after) {
+    return callServer('getAreas').then(function (data) {
+      gAreas = data.areas || [];
+      if (after) after();
+    }).catch(function (e) {
+      showToast('区域の一覧を取得できませんでした: ' + e.message, 'error');
+      throw e; // 呼び出し元が再試行の導線を出せるように失敗を返す
+    });
+  }
+
+  /** 選択中の大区域を読み直す(建物の状態を最新にする)。区域が未選択なら失敗を返す。 */
+  function reloadCurrentArea(after) {
+    if (!gSel) return Promise.reject(new Error('区域が選ばれていません'));
+    return loadAreaDetail(gSel.areaId, gSel.subareaId, after);
+  }
+
+  // ---------- 選択 ----------
+
+  function selectArea(areaId, subareaId) {
+    if (gSel && gDetail && gSel.areaId === areaId) {
+      // 小区域の切り替えだけ: 通信しない
+      gSel = { areaId: areaId, subareaId: subareaId };
+      saveSelection();
+      drawAreaShapes();
+      applyBuildingFilter();
+      updateAreaChip();
+      fitToSelection();
+      return;
+    }
+    loadAreaDetail(areaId, subareaId, fitToSelection).catch(function () { /* 画面に表示済み */ });
+  }
+
+  function selectedSubareas() {
+    if (!gDetail || !gSel) return [];
+    return gSel.subareaId === AREA_ALL ? gDetail.subareas
+      : gDetail.subareas.filter(function (s) { return s.id === gSel.subareaId; });
+  }
+
+  /** 建物を表示するか(選んだ小区域、「全体」なら選んだ大区域に所属する建物)。 */
+  function isBuildingInSelection(b) {
+    if (!gSel) return false;
+    if (b.areaId !== gSel.areaId) return false;
+    return gSel.subareaId === AREA_ALL || b.subareaId === gSel.subareaId;
+  }
+
+  function applyBuildingFilter() {
+    Object.keys(gBuildings).forEach(function (id) { setBuildingVisible(id, isBuildingInSelection(gBuildings[id].data)); });
+  }
+
+  function fitToSelection() {
+    if (!gMap || !gDetail) return;
+    var subs = selectedSubareas();
+    var shapes = subs.length ? subs : gDetail.areas.filter(function (a) { return a.id === gSel.areaId; });
+    var bounds = new google.maps.LatLngBounds();
+    shapes.forEach(function (s) { s.path.forEach(function (p) { bounds.extend({ lat: p[0], lng: p[1] }); }); });
+    if (!bounds.isEmpty()) gMap.fitBounds(bounds);
+  }
+
+  function updateAreaChip() {
+    var chip = $('area-chip');
+    var name;
+    if (!gSel) {
+      name = gAreas.length ? '区域を選ぶ' : '区域なし';
+    } else {
+      var a = areaById(gSel.areaId);
+      var s = gSel.subareaId === AREA_ALL ? null : areaById(gSel.subareaId);
+      name = (a ? a.name : '?') + ' › ' + (s ? s.name : '全体');
+    }
+    // 長い区域名は名前の部分だけを省略し、▼(タップできる印)は必ず残す
+    $('area-chip-name').textContent = name;
+    chip.setAttribute('aria-label', gSel ? '区域: ' + name + '（タップで変更）' : name);
+    chip.classList.toggle('attention', !gSel && gAreas.length > 0);
+  }
+
+  /** 区域が未選択のまま選択シートを閉じたときの案内。 */
+  function showPickAreaHint() {
+    if (gSel || !areasOfLevel(LEVEL.AREA).length) return;
+    var el = $('loading');
+    el.hidden = false;
+    el.textContent = '左上の「区域を選ぶ」をタップして、回る区域を選んでください';
+  }
+
+  // ---------- 区域選択シート ----------
+
+  function openAreaPicker() {
+    if (!areasOfLevel(LEVEL.AREA).length) { showNoAreas(); return; }
+    renderAreaPicker(gSel ? gSel.areaId : null);
+    showSheet('area-sheet');
+  }
+
+  /** pickedAreaId が null なら大区域の一覧、指定ありならその小区域の一覧を出す。 */
+  function renderAreaPicker(pickedAreaId) {
+    var list = $('area-list');
+    clearChildren(list);
+    $('area-sheet').scrollTop = 0;
+    var legend = document.createElement('p');
+    legend.className = 'ed-note';
+    legend.textContent = '地図の橙色の部分は、まだ区域に割り当てられていない場所です。';
+    list.appendChild(legend);
+    var title = $('area-sheet-title');
+    if (!pickedAreaId) {
+      title.textContent = '大区域を選んでください';
+      areasOfLevel(LEVEL.AREA).forEach(function (a) {
+        list.appendChild(areaRow(a.name, gSel && gSel.areaId === a.id, function () { renderAreaPicker(a.id); }, '›'));
+      });
+      return;
+    }
+    var area = areaById(pickedAreaId);
+    title.textContent = (area ? area.name : '') + ' の小区域';
+    var back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'link-btn';
+    back.textContent = '← 大区域の一覧に戻る';
+    back.addEventListener('click', function () { renderAreaPicker(null); });
+    list.appendChild(back);
+    list.appendChild(areaRow('全体（この大区域のすべて）', gSel && gSel.areaId === pickedAreaId && gSel.subareaId === AREA_ALL, function () {
+      showSheet(null);
+      selectArea(pickedAreaId, AREA_ALL);
+    }));
+    var subs = areasOfLevel(LEVEL.SUBAREA, pickedAreaId);
+    if (!subs.length) {
+      var p = document.createElement('p');
+      p.className = 'empty-note';
+      p.textContent = 'この大区域には、まだ小区域がありません。';
+      list.appendChild(p);
+    }
+    subs.forEach(function (s) {
+      list.appendChild(areaRow(s.name, gSel && gSel.subareaId === s.id, function () {
+        showSheet(null);
+        selectArea(pickedAreaId, s.id);
+      }));
+    });
+  }
+
+  function areaRow(text, current, onClick, tail) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'unit-row' + (current ? ' just-saved' : '');
+    var lab = document.createElement('span');
+    lab.className = 'unit-label';
+    lab.textContent = text;
+    b.appendChild(lab);
+    if (current) {
+      var cur = document.createElement('span');
+      cur.className = 'unit-status st-met';
+      cur.textContent = '選択中';
+      b.appendChild(cur);
+    }
+    if (tail) {
+      var t = document.createElement('span');
+      t.className = 'unit-status';
+      t.textContent = tail;
+      b.appendChild(t);
+    }
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  // ---------- 境界線の描画 ----------
+
+  function toLatLngs(path) {
+    return path.map(function (p) { return { lat: p[0], lng: p[1] }; });
+  }
+
+  function clearAreaShapes() {
+    gAreaShapes.forEach(function (s) { s.setMap(null); });
+    gAreaShapes = [];
+  }
+
+  function addShape(path, opts) {
+    var poly = new google.maps.Polygon(Object.assign({
+      paths: toLatLngs(path), map: gMap, clickable: false, fillOpacity: 0,
+    }, opts));
+    gAreaShapes.push(poly);
+    return poly;
+  }
+
+  /**
+   * 境界線: 会衆エリア=最も太い線 / 選択中の大区域=太い実線 / 他の大区域=細い線 /
+   * 小区域=細い線(選択中の小区域は薄い塗り)。色だけに頼らず線の太さでも区別する。
+   */
+  function drawAreaShapes() {
+    clearAreaShapes();
+    if (!gDetail || !gMap) return;
+    if (gDetail.territory) addShape(gDetail.territory.path, { strokeColor: '#202124', strokeWeight: 6, strokeOpacity: 0.7, zIndex: 0 });
+    gDetail.areas.forEach(function (a) {
+      var selected = gSel && a.id === gSel.areaId;
+      addShape(a.path, { strokeColor: selected ? '#1a73e8' : '#5f6368', strokeWeight: selected ? 4 : 1.5, strokeOpacity: selected ? 0.95 : 0.6, zIndex: 1 });
+    });
+    gDetail.subareas.forEach(function (s) {
+      var selected = gSel && s.id === gSel.subareaId;
+      addShape(s.path, {
+        strokeColor: '#1a73e8', strokeWeight: selected ? 4 : 1.5, strokeOpacity: 0.9,
+        fillColor: '#1a73e8', fillOpacity: selected ? 0.15 : 0, zIndex: 2,
+      });
+    });
+    if (typeof drawUnassignedShapes === 'function') drawUnassignedShapes();
+  }
+
+  // ---------- 未割り当てエリアの塗り ----------
+
+  function signedAreaOf(path) {
+    var s = 0;
+    for (var i = 0; i < path.length; i++) { var a = path[i], b = path[(i + 1) % path.length]; s += a[1] * b[0] - b[1] * a[0]; }
+    return s / 2;
+  }
+
+  /**
+   * 親の境界を外側の輪郭、子の境界を穴にした多角形(子同士は重ならない制約なので穴として描ける)。
+   * 穴は外側と逆向きの頂点順にそろえる(Maps は向きの逆な path を穴として塗らない)。
+   */
+  function unassignedPolygon(outer, holes, opacity) {
+    var outerSign = signedAreaOf(outer) > 0;
+    var paths = [toLatLngs(outer)].concat(holes.map(function (h) {
+      var hp = (signedAreaOf(h) > 0) === outerSign ? h.slice().reverse() : h;
+      return toLatLngs(hp);
+    }));
+    return new google.maps.Polygon({
+      paths: paths, map: gMap, clickable: false, strokeOpacity: 0,
+      fillColor: '#e37400', fillOpacity: opacity, zIndex: 0,
+    });
+  }
+
+  /** 一般の表示: 会衆エリア内で大区域に入っていない部分と、選んだ大区域内で小区域に入っていない部分を薄く塗る。 */
+  function drawUnassignedShapes() {
+    if (!gDetail) return;
+    if (gDetail.territory) {
+      gAreaShapes.push(unassignedPolygon(gDetail.territory.path, gDetail.areas.map(function (a) { return a.path; }), 0.12));
+    }
+    var cur = gDetail.areas.filter(function (a) { return gSel && a.id === gSel.areaId; })[0];
+    if (cur) gAreaShapes.push(unassignedPolygon(cur.path, gDetail.subareas.map(function (s) { return s.path; }), 0.12));
+  }
+
+  // ---------- 点の多角形内判定(画面の事前チェック用。決定はサーバー) ----------
+
+  function pointInPath(lat, lng, path) {
+    // 境界線の上(許容幅以内)は内側とみなす(サーバーと同じ扱い)
+    for (var k = 0; k < path.length; k++) {
+      var A = path[k], B = path[(k + 1) % path.length];
+      var len = Math.hypot(B[0] - A[0], B[1] - A[1]);
+      if (!len) continue;
+      var cross = ((B[1] - A[1]) * (lat - A[0]) - (B[0] - A[0]) * (lng - A[1])) / len;
+      var within = lat >= Math.min(A[0], B[0]) - LIMITS.geoEps && lat <= Math.max(A[0], B[0]) + LIMITS.geoEps &&
+        lng >= Math.min(A[1], B[1]) - LIMITS.geoEps && lng <= Math.max(A[1], B[1]) + LIMITS.geoEps;
+      if (Math.abs(cross) <= LIMITS.geoEps && within) return true;
+    }
+    var inside = false;
+    for (var i = 0, j = path.length - 1; i < path.length; j = i++) {
+      var yi = path[i][0], xi = path[i][1], yj = path[j][0], xj = path[j][1];
+      if ((yi > lat) !== (yj > lat)) {
+        var x = (xj - xi) * (lat - yi) / (yj - yi) + xi;
+        if (lng < x) inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  /** 読み込み済みの小区域のうち、点が入るもの(なければ null)。 */
+  function subareaAt(lat, lng) {
+    if (!gDetail) return null;
+    return gDetail.subareas.filter(function (s) { return pointInPath(lat, lng, s.path); })[0] || null;
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    $('area-chip').addEventListener('click', openAreaPicker);
+    $('area-close').addEventListener('click', function () { showSheet(null); showPickAreaHint(); });
+  });
+</script>

@@ -1,112 +1,327 @@
 <script>
   /**
-   * ボトムシート型 記録入力モーダル。
-   * 記録ボタンは ◯(会えた=met) / 空(空き家=vacant) の2つ。× は家単位の訪問拒否フラグ。
-   * ユーザー由来の文字列(name / memo / 状態表示)は textContent のみで反映する(XSS対策)。
+   * ボトムシート: 部屋一覧(集合住宅・フロア別)と記録シート(部屋1つ分)。
+   * 記録ボタンは ◯(会えた=met) / 空(空き家=vacant) の2つ。× は部屋単位の訪問拒否フラグ。
+   * ユーザー由来の文字列(建物名・部屋番号・メモ)は textContent / createElement のみで反映する(XSS対策)。
    * 通信中は全操作を disabled(二重送信・相互干渉防止)、失敗時はリトライ導線を出す。
    */
-  var currentMarker = null;
+  var SHEET_IDS = ['sheet', 'unit-sheet', 'editor-sheet', 'area-sheet', 'area-form-sheet'];
+  var openSheetId = null;
+  var currentBuildingId = null;
+  var currentUnitId = null;
   var busy = false;
 
-  function statusText(m) {
-    var base = m.status === STATUS.MET ? '会えた'
-      : m.status === STATUS.VACANT ? '空き家'
-      : '未訪問';
-    return '状態: ' + base + (m.doNotVisit ? ' / 訪問拒否' : '');
+  function $(id) { return document.getElementById(id); }
+
+  /** 指定したシートだけを開く(null なら全て閉じる)。 */
+  function showSheet(id) {
+    SHEET_IDS.forEach(function (s) { $(s).hidden = s !== id; });
+    $('sheet-backdrop').hidden = !id;
+    openSheetId = id;
   }
 
+  function clearChildren(el) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }
+
+  function unitLabel(u) {
+    return u.label || '(番号未設定)';
+  }
+
+  function statusWord(u) {
+    return u.status === STATUS.MET ? '会えた' : u.status === STATUS.VACANT ? '空き家' : '未訪問';
+  }
+
+  function statusMark(u) {
+    return u.status === STATUS.MET ? '◯' : u.status === STATUS.VACANT ? '空' : '・';
+  }
+
+  function statusText(u) {
+    return '状態: ' + statusWord(u) + (u.doNotVisit ? ' / 訪問拒否' : '');
+  }
+
+  /** フロア昇順、フロア内は部屋番号の自然順(101 < 102 < 1001)。 */
+  function sortUnits(units) {
+    return units.slice().sort(function (a, b) {
+      if (a.floor !== b.floor) return a.floor - b.floor;
+      return String(a.label).localeCompare(String(b.label), 'ja', { numeric: true });
+    });
+  }
+
+  function currentBuilding() {
+    return currentBuildingId ? latestBuilding(currentBuildingId) : null;
+  }
+
+  function currentUnit() {
+    var b = currentBuilding();
+    if (!b) return null;
+    return b.units.filter(function (u) { return u.id === currentUnitId; })[0] || null;
+  }
+
+  // ---------- 入口 ----------
+
+  /** マーカーのタップ: 一戸建ては記録シート、集合住宅は部屋一覧。 */
+  function openBuilding(b) {
+    currentBuildingId = b.id;
+    if (b.kind === KIND.APARTMENT) openUnitList(b);
+    else if (b.units.length) openRecordSheet(b, b.units[0]);
+  }
+
+  // ---------- 部屋一覧(集合住宅) ----------
+
+  /** focusUnitId を渡すと、その部屋の行までスクロールして強調する(続けて回るとき位置を見失わない)。 */
+  function openUnitList(b, focusUnitId, scrollOnly) {
+    currentBuildingId = b.id;
+    currentUnitId = null;
+    $('unit-title').textContent = buildingTitle(b);
+    var c = apartmentCounts(b);
+    $('unit-summary').textContent = '会えた ' + c.met + ' / ' + c.total + ' 部屋（記録済み ' + c.done + '）';
+
+    var list = $('unit-list');
+    clearChildren(list);
+    if (!b.units.length) {
+      var empty = document.createElement('p');
+      empty.className = 'empty-note';
+      empty.textContent = 'まだ部屋が登録されていません。「建物を編集」から追加できます。';
+      list.appendChild(empty);
+    }
+    var floor = null;
+    var focusRow = null;
+    sortUnits(b.units).forEach(function (u) {
+      if (u.floor !== floor) {
+        floor = u.floor;
+        var h = document.createElement('h3');
+        h.className = 'floor-head';
+        h.textContent = floor + '階';
+        list.appendChild(h);
+      }
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'unit-row';
+      var lab = document.createElement('span');
+      lab.className = 'unit-label';
+      lab.textContent = unitLabel(u);
+      var st = document.createElement('span');
+      st.className = 'unit-status st-' + u.status;
+      st.textContent = statusMark(u) + ' ' + statusWord(u);
+      row.appendChild(lab);
+      row.appendChild(st);
+      if (u.doNotVisit) {
+        var ng = document.createElement('span');
+        ng.className = 'unit-ng';
+        ng.textContent = '× 拒否';
+        row.appendChild(ng);
+      }
+      if (u.id === focusUnitId) {
+        if (!scrollOnly) row.classList.add('just-saved');
+        focusRow = row;
+      }
+      row.addEventListener('click', function () {
+        var lb = latestBuilding(b.id);
+        var lu = lb ? lb.units.filter(function (x) { return x.id === u.id; })[0] : null;
+        openRecordSheet(lb, lu);
+      });
+      list.appendChild(row);
+    });
+    showSheet('unit-sheet');
+    if (focusRow) focusRow.scrollIntoView({ block: 'center' });
+  }
+
+  // ---------- 記録シート(部屋1つ分) ----------
+
   function setMsg(text, kind) {
-    var el = document.getElementById('sheet-msg');
+    var el = $('sheet-msg');
     el.textContent = text;
     el.className = 'sheet-msg' + (kind ? ' ' + kind : '');
   }
 
   function setBusy(on) {
     busy = on;
-    document.getElementById('btn-met').disabled = on;
-    document.getElementById('btn-vacant').disabled = on;
-    document.getElementById('chk-refusal').disabled = on;
+    $('btn-met').disabled = on;
+    $('btn-vacant').disabled = on;
+    $('chk-refusal').disabled = on;
+    $('sheet-back').disabled = on;
+    $('sheet-close').disabled = on;
+    $('sheet-edit').disabled = on;
   }
 
-  function showSheet(on) {
-    document.getElementById('sheet').hidden = !on;
-    document.getElementById('sheet-backdrop').hidden = !on;
+  /** 訪問拒否の表示(状態を文字と枠の色でも示す。一戸建ては「この家」、集合住宅は「この部屋」)。 */
+  function updateRefusalUi() {
+    var b = currentBuilding();
+    var on = $('chk-refusal').checked;
+    var target = b && b.kind === KIND.APARTMENT ? 'この部屋' : 'この家';
+    $('refusal-text').textContent = target + 'を「訪問拒否」にする（現在: ' + (on ? 'オン' : 'オフ') + '）';
+    $('refusal-label').classList.toggle('on', on);
   }
 
-  function openSheet(m) {
-    currentMarker = m;
-    busy = false;
-    document.getElementById('sheet-title').textContent = m.name || '(名称未設定)';
-    document.getElementById('sheet-status').textContent = statusText(m);
-    document.getElementById('memo').value = '';
-    document.getElementById('chk-refusal').checked = !!m.doNotVisit;
-    document.getElementById('chk-refusal').disabled = false;
-    document.getElementById('btn-met').disabled = false;
-    document.getElementById('btn-vacant').disabled = false;
+  function openRecordSheet(b, u) {
+    if (!b || !u) return;
+    currentBuildingId = b.id;
+    currentUnitId = u.id;
+    var isApt = b.kind === KIND.APARTMENT;
+    $('sheet-title').textContent = isApt ? buildingTitle(b) + '　' + unitLabel(u) : buildingTitle(b);
+    $('sheet-back').hidden = !isApt;
+    $('sheet-status').textContent = statusText(u);
+    $('memo').value = '';
+    $('sheet-refresh').hidden = true;
+    $('chk-refusal').checked = !!u.doNotVisit;
+    updateRefusalUi();
+    setBusy(false);
     setMsg('', '');
-    showSheet(true);
-    document.getElementById('btn-met').focus();
+    showSheet('sheet');
+    $('btn-met').focus();
   }
 
-  function closeSheet() {
-    if (busy) return;
-    var memo = document.getElementById('memo').value;
-    if (memo && memo.trim()) {
-      if (!confirm('入力中のメモは保存されません。閉じますか？')) return;
-    }
-    showSheet(false);
-    currentMarker = null;
+  /** 入力中のメモがあれば確認する。破棄してよければ true。 */
+  function confirmDiscardMemo() {
+    var memo = $('memo').value;
+    return !(memo && memo.trim()) || confirm('入力中のメモは保存されません。よろしいですか？');
+  }
+
+  function closeRecordSheet() {
+    if (busy || !confirmDiscardMemo()) return;
+    showSheet(null);
+    currentUnitId = null;
+  }
+
+  function backToUnitList() {
+    if (busy || !confirmDiscardMemo()) return;
+    var b = currentBuilding();
+    if (b) openUnitList(b, currentUnitId, true);
+    else showSheet(null);
+  }
+
+  /** 保存後: 集合住宅は部屋一覧へ戻る(続けて回れるように)、一戸建ては閉じる。 */
+  function afterRecorded(unitId) {
+    setTimeout(function () {
+      if (openSheetId !== 'sheet' || currentUnitId !== unitId) return; // 利用者が既に別の操作に移った
+      var b = currentBuilding();
+      if (b && b.kind === KIND.APARTMENT) openUnitList(b, unitId);
+      else { showSheet(null); currentUnitId = null; }
+    }, 800);
   }
 
   // result: STATUS.MET(会えた) または STATUS.VACANT(空き家)
   function record(result) {
-    if (!currentMarker || busy) return;
+    var u = currentUnit();
+    if (!u || busy) return;
     setBusy(true);
     setMsg('保存中…', '');
-    var memo = document.getElementById('memo').value;
-    callServer('recordVisit', { markerId: currentMarker.id, memo: memo, result: result })
+    var memo = $('memo').value;
+    callServer('recordVisit', { unitId: u.id, memo: memo, result: result })
       .then(function (res) {
-        currentMarker.status = res.status;
-        refreshMarker({ id: res.markerId, status: res.status });
-        document.getElementById('sheet-status').textContent = statusText(currentMarker);
+        var b = updateUnitLocal(res.buildingId, { id: res.unitId, status: res.status });
+        var nu = b ? b.units.filter(function (x) { return x.id === res.unitId; })[0] : null;
+        if (nu && currentUnitId === res.unitId) $('sheet-status').textContent = statusText(nu);
+        $('memo').value = '';
+        hideStaleFailure();
+        var word = res.status === STATUS.MET ? '◯ 会えた' : '空 空き家';
         setMsg('保存しました', 'success');
-        setTimeout(function () { showSheet(false); currentMarker = null; }, 800);
+        showToast(word + ' を保存しました', 'success');
+        afterRecorded(res.unitId);
       })
       .catch(function (e) {
         setBusy(false);
-        setMsg('保存に失敗しました: ' + e.message + '（もう一度お試しください）', 'error');
+        // 届いたか分からない失敗では、押し直すと記録が2件になり得るので確認を促す
+        var text = isUncertainFailure(e)
+          ? '保存できたか分かりませんでした。下の「最新の状態を確認」を押して、部屋の状態を見てから押し直してください。'
+          : '保存に失敗しました: ' + e.message + '（もう一度お試しください）';
+        setMsg(text, 'error');
+        showToast(text, 'error');
+        if (isUncertainFailure(e)) $('sheet-refresh').hidden = false;
       });
   }
 
   function toggleRefusal() {
-    if (!currentMarker || busy) return;
-    var chk = document.getElementById('chk-refusal');
+    var u = currentUnit();
+    if (!u || busy) return;
+    var chk = $('chk-refusal');
     var flag = chk.checked;
     setBusy(true);
     setMsg('更新中…', '');
-    callServer('setVisitRefusal', { markerId: currentMarker.id, flag: flag })
+    $('refusal-text').textContent = '「訪問拒否」を変更中…';
+    callServer('setVisitRefusal', { unitId: u.id, flag: flag })
       .then(function (res) {
         setBusy(false);
-        currentMarker.doNotVisit = res.doNotVisit;
-        refreshMarker({ id: res.markerId, doNotVisit: res.doNotVisit });
-        document.getElementById('sheet-status').textContent = statusText(currentMarker);
-        setMsg(res.doNotVisit ? '「訪問拒否」に設定しました' : '「訪問拒否」を解除しました', 'success');
+        var b = updateUnitLocal(res.buildingId, { id: res.unitId, doNotVisit: res.doNotVisit });
+        var nu = b ? b.units.filter(function (x) { return x.id === res.unitId; })[0] : null;
+        if (nu && currentUnitId === res.unitId) $('sheet-status').textContent = statusText(nu);
+        updateRefusalUi();
+        hideStaleFailure();
+        var text = res.doNotVisit ? '「訪問拒否」に設定しました' : '「訪問拒否」を解除しました';
+        setMsg(text, 'success');
+        showToast(text, 'success');
       })
       .catch(function (e) {
         setBusy(false);
         chk.checked = !flag; // 失敗時は元に戻す
+        updateRefusalUi();
         setMsg('更新に失敗しました: ' + e.message, 'error');
+        showToast('更新に失敗しました: ' + e.message, 'error');
       });
   }
 
+  /** 建物データだけを取り直し(地図は読み直さない)、同じ部屋の記録シートを開き直す。 */
+  function refreshCurrentUnit() {
+    var bid = currentBuildingId;
+    var uid = currentUnitId;
+    $('sheet-refresh').disabled = true;
+    reloadCurrentArea()
+      .then(function () {
+        var b = latestBuilding(bid);
+        var u = b ? b.units.filter(function (x) { return x.id === uid; })[0] : null;
+        $('sheet-refresh').disabled = false;
+        if (b && u) {
+          openRecordSheet(b, u);
+          showToast('最新の状態: ' + statusWord(u) + (u.doNotVisit ? '（訪問拒否）' : ''), '');
+        } else {
+          showSheet(null);
+          showToast('この部屋は見つかりませんでした（削除された可能性があります）', 'error');
+        }
+      })
+      .catch(function () {
+        // 取り直しに失敗したら、手元の古いデータを「最新」として見せない
+        $('sheet-refresh').disabled = false;
+        showToast('確認できませんでした。電波の良い場所で、もう一度「最新の状態を確認」を押してください', 'error');
+      });
+  }
+
+  /** 通信が戻って記録できたら、上部に残っている読み込み失敗の表示を閉じる。 */
+  function hideStaleFailure() {
+    var el = $('loading');
+    if (el && !el.hidden && el.querySelector('.retry-btn')) el.hidden = true;
+  }
+
+  function openEditorForCurrent() {
+    var b = currentBuilding();
+    if (!b) return;
+    if (openSheetId === 'sheet' && (busy || !confirmDiscardMemo())) return;
+    openEditor(b);
+  }
+
+  /** 背景タップ・Escape: 開いているシートに応じて閉じる。 */
+  function closeCurrentSheet() {
+    if (openSheetId === 'sheet') closeRecordSheet();
+    else if (openSheetId === 'unit-sheet') showSheet(null);
+    else if (openSheetId === 'editor-sheet') closeEditor();
+    else if (openSheetId === 'area-sheet') { showSheet(null); showPickAreaHint(); }
+    else if (openSheetId === 'area-form-sheet') closeAreaForm();
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
-    document.getElementById('btn-met').addEventListener('click', function () { record(STATUS.MET); });
-    document.getElementById('btn-vacant').addEventListener('click', function () { record(STATUS.VACANT); });
-    document.getElementById('chk-refusal').addEventListener('change', toggleRefusal);
-    document.getElementById('sheet-close').addEventListener('click', closeSheet);
-    document.getElementById('sheet-backdrop').addEventListener('click', closeSheet);
+    $('btn-met').addEventListener('click', function () { record(STATUS.MET); });
+    $('btn-vacant').addEventListener('click', function () { record(STATUS.VACANT); });
+    $('chk-refusal').addEventListener('change', toggleRefusal);
+    $('sheet-close').addEventListener('click', closeRecordSheet);
+    $('sheet-back').addEventListener('click', backToUnitList);
+    $('sheet-edit').addEventListener('click', openEditorForCurrent);
+    $('unit-close').addEventListener('click', function () { showSheet(null); });
+    $('unit-edit').addEventListener('click', openEditorForCurrent);
+    $('sheet-backdrop').addEventListener('click', closeCurrentSheet);
+    $('toast').addEventListener('click', function () { $('toast').hidden = true; });
+    $('sheet-refresh').addEventListener('click', refreshCurrentUnit);
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && !document.getElementById('sheet').hidden) closeSheet();
+      if (e.key === 'Escape' && openSheetId) closeCurrentSheet();
     });
   });
 </script>

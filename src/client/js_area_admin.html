@@ -1,0 +1,783 @@
+<script>
+  /**
+   * 区域の編集(管理者のみ・PC想定)。architecture.md §3.8 / §5「区域の編集」。
+   * ※ 図形の判定(g* 関数)は src/server/service.js の判定と同じ式。片方を変えたら必ずもう片方も直す。
+   * - 会衆エリア・大区域・小区域を、地図のクリックで頂点を打って描き、頂点のドラッグで調整し、削除できる
+   * - はみ出し・重なり・自己交差になる操作は受け付けず、直前の形に戻して理由を表示する(サーバーも最後に同じ判定をする)
+   * - 近くの区域の頂点・辺(画面上10px以内)に吸着させ、隣り合う区域を隙間なく接して作れるようにする
+   * - 未所属の建物を専用の印で表示し、未割り当てエリアを濃く塗る
+   * 管理者フラグ(IS_ADMIN)は画面の出し分けだけに使う。権限の判定はサーバーが毎回行う。
+   * 区域名は textContent / value / createElement でだけ扱う(XSS対策)。
+   */
+  var SNAP_PX = 10;
+  var gAdmin = {
+    on: false,
+    areas: [],          // getAreasForEdit の結果(境界・建物数つき)
+    shapes: {},         // id -> google.maps.Polygon
+    selectedId: null,
+    mode: 'idle',       // 'idle' | 'draw' | 'edit'
+    draw: null,         // { level, parentId, path: [[lat,lng]], line }
+    edit: null,         // { id(新規は null), level, parentId, poly, original, listeners, reverting }
+    form: null,         // 名前・並び順フォームの状態
+    markers: [],        // 未所属の建物の印
+    unassignedCount: 0,
+    unassignedShapes: [],
+    overlay: null,
+    mapClick: null,
+    busy: false,
+    requestIds: {},
+  };
+
+  function r6(n) { return Math.round(n * 1e6) / 1e6; }
+  function geoEps() { return LIMITS.geoEps; }
+
+  // ---------- 図形の判定(サーバーの service.js と同じ考え方。サーバーのファイルは読み込めないため移植) ----------
+
+  function gOrient(a, b, c) { return (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1]); }
+  function gSide(a, b, p) {
+    var len = Math.sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+    if (len === 0) return 0;
+    var d = gOrient(a, b, p) / len;
+    return d > geoEps() ? 1 : d < -geoEps() ? -1 : 0;
+  }
+  function gOnSeg(p, a, b) {
+    var e = geoEps();
+    if (gSide(a, b, p) !== 0) return false;
+    return p[0] >= Math.min(a[0], b[0]) - e && p[0] <= Math.max(a[0], b[0]) + e &&
+      p[1] >= Math.min(a[1], b[1]) - e && p[1] <= Math.max(a[1], b[1]) + e;
+  }
+  function gOnBoundary(p, path) {
+    for (var i = 0; i < path.length; i++) if (gOnSeg(p, path[i], path[(i + 1) % path.length])) return true;
+    return false;
+  }
+  function gIn(p, path) {
+    if (gOnBoundary(p, path)) return true;
+    var inside = false;
+    for (var i = 0, j = path.length - 1; i < path.length; j = i++) {
+      var yi = path[i][0], xi = path[i][1], yj = path[j][0], xj = path[j][1];
+      if ((yi > p[0]) !== (yj > p[0]) && p[1] < (xj - xi) * (p[0] - yi) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+  function gStrictIn(p, path) { return !gOnBoundary(p, path) && gIn(p, path); }
+  function gCross(a, b, c, d) { return gSide(a, b, c) * gSide(a, b, d) < 0 && gSide(c, d, a) * gSide(c, d, b) < 0; }
+  function gTouch(a, b, c, d) { return gCross(a, b, c, d) || gOnSeg(c, a, b) || gOnSeg(d, a, b) || gOnSeg(a, c, d) || gOnSeg(b, c, d); }
+  function gArea(path) {
+    var s = 0;
+    for (var i = 0; i < path.length; i++) { var a = path[i], b = path[(i + 1) % path.length]; s += a[1] * b[0] - b[1] * a[0]; }
+    return s / 2;
+  }
+  function gSimple(path) {
+    var n = path.length;
+    if (n < 3) return false;
+    for (var i = 0; i < n; i++) {
+      var a = path[i], b = path[(i + 1) % n];
+      if (Math.abs(a[0] - b[0]) <= geoEps() && Math.abs(a[1] - b[1]) <= geoEps()) return false;
+      for (var j = i + 1; j < n; j++) {
+        if (j === i + 1 || (i === 0 && j === n - 1)) continue;
+        if (gTouch(a, b, path[j], path[(j + 1) % n])) return false;
+      }
+    }
+    return Math.abs(gArea(path)) > geoEps() * geoEps();
+  }
+  function gInner(path) {
+    var ccw = gArea(path) > 0, pts = [];
+    for (var i = 0; i < path.length; i++) {
+      var a = path[i], b = path[(i + 1) % path.length];
+      var dy = b[0] - a[0], dx = b[1] - a[1], len = Math.sqrt(dx * dx + dy * dy) || 1;
+      var d = Math.min(geoEps() * LIMITS.innerOffsetFactor, len * 0.25);
+      var nx = (ccw ? -dy : dy) / len, ny = (ccw ? dx : -dx) / len;
+      var p = [(a[0] + b[0]) / 2 + ny * d, (a[1] + b[1]) / 2 + nx * d];
+      if (gStrictIn(p, path)) pts.push(p);
+    }
+    return pts;
+  }
+  function gWithin(child, parent) {
+    var i, j;
+    for (i = 0; i < child.length; i++) if (!gIn(child[i], parent)) return false;
+    for (i = 0; i < child.length; i++) {
+      var c1 = child[i], c2 = child[(i + 1) % child.length];
+      for (j = 0; j < parent.length; j++) if (gCross(c1, c2, parent[j], parent[(j + 1) % parent.length])) return false;
+      if (!gIn([(c1[0] + c2[0]) / 2, (c1[1] + c2[1]) / 2], parent)) return false;
+    }
+    return true;
+  }
+  function gOverlap(a, b) {
+    var i, j;
+    for (i = 0; i < a.length; i++) {
+      for (j = 0; j < b.length; j++) if (gCross(a[i], a[(i + 1) % a.length], b[j], b[(j + 1) % b.length])) return true;
+    }
+    for (i = 0; i < a.length; i++) if (gStrictIn(a[i], b)) return true;
+    for (j = 0; j < b.length; j++) if (gStrictIn(b[j], a)) return true;
+    var sa = gInner(a), sb = gInner(b);
+    for (i = 0; i < sa.length; i++) if (gStrictIn(sa[i], b)) return true;
+    for (j = 0; j < sb.length; j++) if (gStrictIn(sb[j], a)) return true;
+    return false;
+  }
+
+  // ---------- 区域データ ----------
+
+  function eById(id) { return gAdmin.areas.filter(function (a) { return a.id === id; })[0] || null; }
+  function eOf(level, parentId) {
+    return gAdmin.areas.filter(function (a) { return a.level === level && (parentId === undefined || a.parentId === parentId); });
+  }
+  function eTerritory() { return eOf(LEVEL.TERRITORY)[0] || null; }
+  function levelName(level) {
+    return level === LEVEL.TERRITORY ? '会衆エリア' : level === LEVEL.AREA ? '大区域' : '小区域';
+  }
+
+  /**
+   * 区域の形が制約を満たすか。満たさなければ理由(利用者向けの文)、満たせば null。
+   * selfId は編集中の区域(新規は null)。
+   */
+  function checkCandidate(level, parentId, selfId, path) {
+    if (!gSimple(path)) return '境界の線が交差しています';
+    var others;
+    if (level === LEVEL.TERRITORY) {
+      if (eOf(LEVEL.AREA).some(function (a) { return !gWithin(a.path, path); })) return '中の大区域がはみ出してしまいます';
+      return null;
+    }
+    if (level === LEVEL.AREA) {
+      var terr = eTerritory();
+      if (!terr) return '先に会衆エリアを作成してください';
+      if (!gWithin(path, terr.path)) return '会衆エリアからはみ出しています';
+      others = eOf(LEVEL.AREA).filter(function (a) { return a.id !== selfId; });
+      if (others.some(function (a) { return gOverlap(path, a.path); })) return '他の大区域と重なっています';
+      if (selfId && eOf(LEVEL.SUBAREA, selfId).some(function (s) { return !gWithin(s.path, path); })) return '中の小区域がはみ出してしまいます';
+      return null;
+    }
+    var parent = eById(parentId);
+    if (!parent) return '親の大区域が見つかりません';
+    if (!gWithin(path, parent.path)) return '大区域からはみ出しています';
+    others = eOf(LEVEL.SUBAREA, parentId).filter(function (s) { return s.id !== selfId; });
+    if (others.some(function (s) { return gOverlap(path, s.path); })) return '他の小区域と重なっています';
+    return null;
+  }
+
+  /** 描画途中(閉じる前)の1点を足してよいか。 */
+  function checkDrawStep(level, parentId, path, p) {
+    var prev = path[path.length - 1];
+    var parentPath = level === LEVEL.AREA ? (eTerritory() || {}).path : level === LEVEL.SUBAREA ? (eById(parentId) || {}).path : null;
+    if (parentPath && !gIn(p, parentPath)) return levelName(level === LEVEL.AREA ? LEVEL.TERRITORY : LEVEL.AREA) + 'の外には置けません';
+    var siblings = level === LEVEL.AREA ? eOf(LEVEL.AREA) : level === LEVEL.SUBAREA ? eOf(LEVEL.SUBAREA, parentId) : [];
+    if (siblings.some(function (s) { return gStrictIn(p, s.path); })) return '他の区域の中には置けません';
+    if (prev) {
+      var edgesCross = function (path2) {
+        for (var i = 0; i < path2.length; i++) if (gCross(prev, p, path2[i], path2[(i + 1) % path2.length])) return true;
+        return false;
+      };
+      if (parentPath && edgesCross(parentPath)) return '線が親の区域の外に出ます';
+      if (siblings.some(function (s) { return edgesCross(s.path); })) return '線が他の区域に入ります';
+      for (var k = 0; k < path.length - 2; k++) if (gTouch(prev, p, path[k], path[k + 1])) return '線が交差します';
+    }
+    return null;
+  }
+
+  /**
+   * 親の面積のうち、子で覆われていない部分。{ percent, any }。
+   * any は、許容幅より太い隙間がわずかでも残っているか(0.1% 未満でも true)。
+   */
+  function unassignedInfo(parent, children) {
+    var total = Math.abs(gArea(parent.path));
+    if (!total) return { percent: 0, any: false };
+    var covered = children.reduce(function (s, c) { return s + Math.abs(gArea(c.path)); }, 0);
+    var gap = total - covered;
+    var perimeter = 0;
+    for (var i = 0; i < parent.path.length; i++) {
+      var p = parent.path[i], q = parent.path[(i + 1) % parent.path.length];
+      perimeter += Math.hypot(q[0] - p[0], q[1] - p[1]);
+    }
+    return { percent: Math.max(0, Math.round(gap / total * 1000) / 10), any: gap > perimeter * geoEps() };
+  }
+
+  function percentText(info) {
+    return info.percent > 0 ? info.percent + '%' : (info.any ? 'わずか(0.1%未満)' : '0%');
+  }
+
+  // ---------- 吸着(画面上の距離) ----------
+
+  function ensureOverlay() {
+    if (gAdmin.overlay) return;
+    var ov = new google.maps.OverlayView();
+    ov.onAdd = function () {};
+    ov.draw = function () {};
+    ov.onRemove = function () {};
+    ov.setMap(gMap);
+    gAdmin.overlay = ov;
+  }
+
+  function toPx(p) {
+    var pr = gAdmin.overlay && gAdmin.overlay.getProjection();
+    return pr ? pr.fromLatLngToContainerPixel(new google.maps.LatLng(p[0], p[1])) : null;
+  }
+
+  /** 近くの区域の頂点(優先)または辺に吸着させた点を返す。近くになければそのまま。 */
+  function snapPoint(p, selfId) {
+    var pp = toPx(p);
+    if (!pp) return p;
+    var best = null;
+    gAdmin.areas.forEach(function (a) {
+      if (a.id === selfId) return;
+      a.path.forEach(function (v) {
+        var vp = toPx(v);
+        var d = Math.hypot(vp.x - pp.x, vp.y - pp.y);
+        if (d <= SNAP_PX && (!best || d < best.d)) best = { d: d, p: v.slice() };
+      });
+    });
+    if (best) return best.p;
+    gAdmin.areas.forEach(function (a) {
+      if (a.id === selfId) return;
+      for (var i = 0; i < a.path.length; i++) {
+        var A = a.path[i], B = a.path[(i + 1) % a.path.length];
+        var dLat = B[0] - A[0], dLng = B[1] - A[1], L2 = dLat * dLat + dLng * dLng;
+        if (!L2) continue;
+        var t = Math.max(0, Math.min(1, ((p[0] - A[0]) * dLat + (p[1] - A[1]) * dLng) / L2));
+        var q = [r6(A[0] + t * dLat), r6(A[1] + t * dLng)];
+        var qp = toPx(q);
+        var d = qp ? Math.hypot(qp.x - pp.x, qp.y - pp.y) : Infinity;
+        if (d <= SNAP_PX && (!best || d < best.d)) best = { d: d, p: q };
+      }
+    });
+    return best ? best.p : p;
+  }
+
+  // ---------- 編集モードの開始・終了 ----------
+
+  function enterAreaEdit() {
+    if (!IS_ADMIN || gAdmin.on || gMode !== 'normal') return;
+    gAdmin.on = true;
+    gAdmin.requestIds = {};
+    gMode = 'admin';
+    showSheet(null);
+    $('area-chip').hidden = true;
+    $('fab-add').hidden = true;
+    $('admin-toggle').hidden = true;
+    $('loading').hidden = true;
+    Object.keys(gBuildings).forEach(function (id) { setBuildingVisible(id, false); });
+    clearAreaShapes();
+    ensureOverlay();
+    gAdmin.mapClick = gMap.addListener('click', onAdminMapClick);
+    $('admin-bar').hidden = false;
+    refreshAdminData();
+  }
+
+  function exitAreaEdit() {
+    if (gAdmin.busy) return;
+    if (gAdmin.mode !== 'idle' && !confirm('保存していない区域の変更があります。破棄して編集を終えますか？')) return;
+    cancelCurrentOp();
+    clearAdminShapes();
+    clearAdminMarkers();
+    if (gAdmin.mapClick) { gAdmin.mapClick.remove(); gAdmin.mapClick = null; }
+    gAdmin.on = false;
+    gAdmin.selectedId = null;
+    gMode = 'normal';
+    $('admin-bar').hidden = true;
+    $('admin-toggle').hidden = false;
+    $('area-chip').hidden = false;
+    // 一般の表示に戻す: 区域の一覧と、選んでいた大区域を読み直す
+    var restore = function () {
+      reloadAreaList(function () {
+        if (gSel && areaById(gSel.areaId)) {
+          reloadCurrentArea().catch(function () { /* 表示済み */ });
+        } else {
+          gSel = null;
+          gDetail = null;
+          clearBuildings();
+          loadAreas();
+        }
+      }).catch(function () {
+        showFatal('区域を読み込めませんでした', true, restore);
+      });
+    };
+    restore();
+  }
+
+  function refreshAdminData() {
+    setAdminBusy(true, '区域を読み込み中…');
+    return Promise.all([callServer('getAreasForEdit'), callServer('getUnassignedBuildings')])
+      .then(function (r) {
+        setAdminBusy(false);
+        gAdmin.loadFailed = false;
+        gAdmin.areas = r[0].areas || [];
+        if (gAdmin.selectedId && !eById(gAdmin.selectedId)) gAdmin.selectedId = null;
+        renderAdminShapes();
+        renderUnassignedMarkers(r[1].buildings || []);
+        renderAdminBar();
+      })
+      .catch(function (e) {
+        setAdminBusy(false);
+        gAdmin.loadFailed = true;
+        showToast('区域を読み込めませんでした: ' + e.message, 'error');
+        renderAdminBar();
+      });
+  }
+
+  // ---------- 描画 ----------
+
+  function latLngs(path) { return path.map(function (p) { return { lat: p[0], lng: p[1] }; }); }
+
+  function shapeStyle(a) {
+    var sel = a.id && a.id === gAdmin.selectedId;
+    if (a.level === LEVEL.TERRITORY) return { strokeColor: '#202124', strokeWeight: sel ? 6 : 4, fillColor: '#202124', fillOpacity: sel ? 0.06 : 0, zIndex: 1 };
+    if (a.level === LEVEL.AREA) return { strokeColor: '#1a73e8', strokeWeight: sel ? 5 : 3, fillColor: '#1a73e8', fillOpacity: sel ? 0.18 : 0.04, zIndex: 2 };
+    return { strokeColor: '#188038', strokeWeight: sel ? 4 : 2, fillColor: '#188038', fillOpacity: sel ? 0.25 : 0.08, zIndex: 3 };
+  }
+
+  function clearAdminShapes() {
+    Object.keys(gAdmin.shapes).forEach(function (id) { gAdmin.shapes[id].setMap(null); });
+    gAdmin.shapes = {};
+    gAdmin.unassignedShapes.forEach(function (s) { s.setMap(null); });
+    gAdmin.unassignedShapes = [];
+  }
+
+  function renderAdminShapes() {
+    clearAdminShapes();
+    var clickable = gAdmin.mode === 'idle';
+    gAdmin.areas.forEach(function (a) {
+      var poly = new google.maps.Polygon(Object.assign({ paths: latLngs(a.path), map: gMap, clickable: clickable, strokeOpacity: 0.9 }, shapeStyle(a)));
+      poly.addListener('click', function () { if (gAdmin.mode === 'idle') selectAdminArea(a.id); });
+      gAdmin.shapes[a.id] = poly;
+    });
+    // 未割り当てエリアを濃く塗る(会衆エリアの中で大区域に入っていない部分、各大区域の中で小区域に入っていない部分)
+    var terr = eTerritory();
+    if (terr) gAdmin.unassignedShapes.push(unassignedPolygon(terr.path, eOf(LEVEL.AREA).map(function (a) { return a.path; }), 0.3));
+    eOf(LEVEL.AREA).forEach(function (a) {
+      gAdmin.unassignedShapes.push(unassignedPolygon(a.path, eOf(LEVEL.SUBAREA, a.id).map(function (s) { return s.path; }), 0.3));
+    });
+  }
+
+  function clearAdminMarkers() {
+    gAdmin.markers.forEach(function (m) { m.setMap(null); });
+    gAdmin.markers = [];
+  }
+
+  /** 未所属の建物: グレーの丸に「!」。地図上でどこにあるかを示し、境界を直す目安にする。 */
+  function renderUnassignedMarkers(list) {
+    clearAdminMarkers();
+    gAdmin.unassignedCount = list.length;
+    list.forEach(function (b) {
+      gAdmin.markers.push(new google.maps.Marker({
+        position: { lat: b.lat, lng: b.lng }, map: gMap, title: '未所属: ' + (b.name || '(名称未設定)'), clickable: false, zIndex: 10,
+        icon: { path: google.maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#80868b', fillOpacity: 1, strokeColor: '#e37400', strokeWeight: 3 },
+        label: { text: '!', color: '#ffffff', fontWeight: 'bold', fontSize: '14px' },
+      }));
+    });
+  }
+
+  // ---------- 選択と操作 ----------
+
+  function selectAdminArea(id) {
+    gAdmin.selectedId = id;
+    Object.keys(gAdmin.shapes).forEach(function (k) {
+      var a = eById(k);
+      if (a) gAdmin.shapes[k].setOptions(shapeStyle(a));
+    });
+    renderAdminBar();
+  }
+
+  function setAdminPolygonsClickable(on) {
+    Object.keys(gAdmin.shapes).forEach(function (k) { gAdmin.shapes[k].setOptions({ clickable: on }); });
+  }
+
+  function startDraw(level, parentId) {
+    gAdmin.requestIds = {};
+    gAdmin.mode = 'draw';
+    gAdmin.draw = {
+      level: level, parentId: parentId, path: [], dots: [],
+      line: new google.maps.Polyline({ map: gMap, path: [], strokeColor: '#c5221f', strokeWeight: 3, clickable: false, zIndex: 20 }),
+    };
+    setAdminPolygonsClickable(false); // 地図のクリックを頂点の追加に使う
+    renderAdminBar();
+  }
+
+  function onAdminMapClick(e) {
+    if (gAdmin.mode !== 'draw' || gAdmin.busy || !e.latLng) return;
+    var d = gAdmin.draw;
+    var p = snapPoint([r6(e.latLng.lat()), r6(e.latLng.lng())], null);
+    // 最初の頂点の近くをクリックしたら形を閉じる
+    if (d.path.length >= LIMITS.vertexMin) {
+      var a = toPx(d.path[0]), b = toPx(p);
+      if (a && b && Math.hypot(a.x - b.x, a.y - b.y) <= SNAP_PX) { closeDraw(); return; }
+    }
+    if (d.path.length >= LIMITS.vertexMax) { showToast('頂点は' + LIMITS.vertexMax + 'までです', 'error'); return; }
+    var reason = checkDrawStep(d.level, d.parentId, d.path, p);
+    if (reason) { showToast(reason + '。別の位置をクリックしてください', ''); $('admin-status').textContent = reason + '。別の位置をクリックしてください'; return; }
+    d.path.push(p);
+    d.line.setPath(latLngs(d.path));
+    var first = d.path.length === 1;
+    d.dots.push(new google.maps.Marker({
+      position: { lat: p[0], lng: p[1] }, map: gMap, clickable: false, zIndex: 21,
+      title: first ? '最初の点(ここをクリックで形を閉じる)' : '',
+      icon: { path: google.maps.SymbolPath.CIRCLE, scale: first ? 8 : 5, fillColor: first ? '#e37400' : '#c5221f', fillOpacity: 1, strokeColor: '#ffffff', strokeWeight: 2 },
+    }));
+    renderAdminBar();
+  }
+
+  function clearDrawDots(d) {
+    (d.dots || []).forEach(function (m) { m.setMap(null); });
+    d.dots = [];
+  }
+
+  function undoDrawPoint() {
+    var d = gAdmin.draw;
+    if (!d || !d.path.length) return;
+    d.path.pop();
+    d.line.setPath(latLngs(d.path));
+    var dot = d.dots.pop();
+    if (dot) dot.setMap(null);
+    renderAdminBar();
+  }
+
+  function closeDraw() {
+    var d = gAdmin.draw;
+    if (!d || d.path.length < LIMITS.vertexMin) return;
+    var reason = checkCandidate(d.level, d.parentId, null, d.path);
+    if (reason) { showToast(reason + '。形を直してください', 'error'); return; }
+    d.line.setMap(null);
+    clearDrawDots(d);
+    var poly = new google.maps.Polygon(Object.assign({ paths: latLngs(d.path), map: gMap, editable: true, clickable: true }, shapeStyle({ level: d.level, id: null })));
+    gAdmin.draw = null;
+    beginPolygonEdit({ id: null, level: d.level, parentId: d.parentId, poly: poly, original: d.path.slice() });
+  }
+
+  function startEditExisting(id) {
+    var a = eById(id);
+    if (!a) return;
+    gAdmin.requestIds = {};
+    beginPolygonEdit({ id: id, level: a.level, parentId: a.parentId, poly: gAdmin.shapes[id], original: a.path.map(function (p) { return p.slice(); }) });
+  }
+
+  function polyPath(poly) {
+    return poly.getPath().getArray().map(function (ll) { return [r6(ll.lat()), r6(ll.lng())]; });
+  }
+
+  /**
+   * 頂点のドラッグ・追加・削除を見張り、制約を満たさない変更は直前の形に戻す。
+   * 頂点は近くの区域の頂点・辺に吸着させる。頂点の右クリックで削除(3頂点未満にはしない)。
+   */
+  function beginPolygonEdit(ed) {
+    gAdmin.mode = 'edit';
+    gAdmin.edit = ed;
+    ed.listeners = [];
+    ed.reverting = false;
+    setAdminPolygonsClickable(false);
+    ed.poly.setOptions({ clickable: true, editable: true });
+    var path = ed.poly.getPath();
+    var guard = function (fn) {
+      return function (i, old) {
+        if (ed.reverting) return;
+        ed.reverting = true;
+        try { fn(i, old); } finally { ed.reverting = false; }
+      };
+    };
+    var validateOrRevert = function (revert) {
+      var reason = checkCandidate(ed.level, ed.parentId, ed.id, polyPath(ed.poly));
+      renderAdminBar();
+      if (reason) {
+        revert();
+        showToast(reason + '。元の位置に戻しました', '');
+        $('admin-status').textContent = reason + '。元の位置に戻しました';
+      }
+    };
+    var snapAt = function (i) {
+      var ll = path.getAt(i);
+      var p = snapPoint([r6(ll.lat()), r6(ll.lng())], ed.id);
+      path.setAt(i, new google.maps.LatLng(p[0], p[1]));
+    };
+    ed.listeners.push(path.addListener('set_at', guard(function (i, old) {
+      snapAt(i);
+      validateOrRevert(function () { path.setAt(i, old); });
+    })));
+    ed.listeners.push(path.addListener('insert_at', guard(function (i) {
+      snapAt(i);
+      validateOrRevert(function () { path.removeAt(i); });
+    })));
+    ed.listeners.push(path.addListener('remove_at', guard(function (i, old) {
+      validateOrRevert(function () { path.insertAt(i, old); });
+    })));
+    ed.listeners.push(ed.poly.addListener('rightclick', function (e) {
+      if (e.vertex == null) return;
+      if (path.getLength() <= LIMITS.vertexMin) {
+        showToast('頂点は' + LIMITS.vertexMin + 'つ以上必要です', '');
+        $('admin-status').textContent = '頂点は' + LIMITS.vertexMin + 'つ以上必要です';
+        return;
+      }
+      path.removeAt(e.vertex);
+    }));
+    renderAdminBar();
+  }
+
+  function endPolygonEdit(restore) {
+    var ed = gAdmin.edit;
+    if (!ed) return;
+    ed.listeners.forEach(function (l) { l.remove(); });
+    if (ed.id) {
+      if (restore) ed.poly.setPath(latLngs(ed.original));
+      ed.poly.setOptions({ editable: false });
+    } else {
+      ed.poly.setMap(null);
+    }
+    gAdmin.edit = null;
+  }
+
+  function cancelCurrentOp() {
+    if (gAdmin.draw) { gAdmin.draw.line.setMap(null); clearDrawDots(gAdmin.draw); gAdmin.draw = null; }
+    endPolygonEdit(true);
+    gAdmin.mode = 'idle';
+    setAdminPolygonsClickable(true);
+  }
+
+  // ---------- 保存 ----------
+
+  function setAdminBusy(on, text) {
+    gAdmin.busy = on;
+    Array.prototype.forEach.call($('admin-bar').querySelectorAll('button, input'), function (el) { el.disabled = on; });
+    if (gAdmin.edit) gAdmin.edit.poly.setOptions({ editable: !on });
+    if (on && text) $('admin-status').textContent = text;
+  }
+
+  /** 区域の変更要求を送る。届いたか分からない失敗のときだけ、やり直しで同じ request_id を使う。 */
+  function adminSubmit(type, payload) {
+    var key = type + ':' + JSON.stringify(payload);
+    if (!gAdmin.requestIds[key]) gAdmin.requestIds[key] = newRequestId();
+    setAdminBusy(true, '保存中…');
+    showToast('保存中…', '');
+    return callServer('submitChange', { type: type, requestId: gAdmin.requestIds[key], payload: payload })
+      .then(function (res) {
+        delete gAdmin.requestIds[key];
+        setAdminBusy(false);
+        return res;
+      }, function (e) {
+        if (!isUncertainFailure(e)) delete gAdmin.requestIds[key];
+        setAdminBusy(false);
+        showToast(isUncertainFailure(e)
+          ? '保存できたか確認できませんでした。もう一度「保存」を押してください（二重にはなりません）'
+          : '保存できませんでした: ' + e.message, 'error');
+        throw e;
+      });
+  }
+
+  function saveEdit() {
+    var ed = gAdmin.edit;
+    if (!ed || gAdmin.busy) return;
+    var path = polyPath(ed.poly);
+    var reason = checkCandidate(ed.level, ed.parentId, ed.id, path);
+    if (reason) { showToast(reason, 'error'); return; }
+    if (!ed.id) { openAreaForm({ level: ed.level, parentId: ed.parentId, path: path }); return; }
+    var t = CHANGE_TYPE;
+    var type = ed.level === LEVEL.TERRITORY ? t.TERRITORY_UPDATE : ed.level === LEVEL.AREA ? t.AREA_UPDATE : t.SUBAREA_UPDATE;
+    var payload = { path: path };
+    if (ed.level === LEVEL.AREA) payload.areaId = ed.id;
+    if (ed.level === LEVEL.SUBAREA) payload.subareaId = ed.id;
+    adminSubmit(type, payload).then(function (res) {
+      endPolygonEdit(false);
+      gAdmin.mode = 'idle';
+      return afterAdminSave(res);
+    }).catch(function () { /* 表示済み */ });
+  }
+
+  function deleteSelected() {
+    var a = eById(gAdmin.selectedId);
+    if (!a || a.level === LEVEL.TERRITORY || gAdmin.busy) return;
+    var extra = a.level === LEVEL.AREA ? '\n配下の小区域もすべて削除されます。' : '';
+    if (!confirm('「' + a.name + '」(' + levelName(a.level) + ')を削除しますか？' + extra +
+      '\n中の建物 ' + a.buildingCount + ' 件は未所属になり、一般の利用者には見えなくなります。')) return;
+    var t = CHANGE_TYPE;
+    var payload = a.level === LEVEL.AREA ? { areaId: a.id } : { subareaId: a.id };
+    adminSubmit(a.level === LEVEL.AREA ? t.AREA_DELETE : t.SUBAREA_DELETE, payload).then(function (res) {
+      gAdmin.selectedId = null;
+      return afterAdminSave(res);
+    }).catch(function () { /* 表示済み */ });
+  }
+
+  /** 保存後: 区域データを読み直してから、保存結果と未割り当ての残りをまとめて1つの通知で出す(保存は止めない)。 */
+  function afterAdminSave(res) {
+    return refreshAdminData().then(function () {
+      if (gAdmin.loadFailed) {
+        showToast('保存しました。画面の更新に失敗したため、「再読み込み」を押してください', 'notice');
+        return;
+      }
+      var r = res && res.reassigned;
+      var msg = '保存しました';
+      if (r) msg += '（建物 ' + r.moved + ' 件の所属が変わりました / ' + r.unassigned + ' 件が未所属になりました）';
+      var info = unassignedSummary();
+      if (info) msg += '。未割り当てのエリアが残っています（' + info + '）。隣の区域に接するように形を直すと埋まります';
+      showToast(msg, (r && r.unassigned) || info ? 'notice' : 'success');
+    });
+  }
+
+  function unassignedSummary() {
+    var parts = [];
+    var terr = eTerritory();
+    if (terr) {
+      var ti = unassignedInfo(terr, eOf(LEVEL.AREA));
+      if (ti.any) parts.push('会衆エリア内 ' + percentText(ti));
+    }
+    var n = eOf(LEVEL.AREA).filter(function (a) { return unassignedInfo(a, eOf(LEVEL.SUBAREA, a.id)).any; }).length;
+    if (n) parts.push('小区域で埋まっていない大区域 ' + n + ' か所');
+    return parts.join(' / ');
+  }
+
+  // ---------- 名前・並び順のフォーム ----------
+
+  /** ctx = { level, parentId, path }(新規)または { id }(名前・並び順の変更)。 */
+  function openAreaForm(ctx) {
+    if (ctx.id) gAdmin.requestIds = {};
+    gAdmin.form = ctx;
+    var a = ctx.id ? eById(ctx.id) : null;
+    var level = a ? a.level : ctx.level;
+    $('area-form-title').textContent = a ? '名前・並び順の変更: ' + a.name : '新しい' + levelName(level) + 'の名前';
+    $('area-form-name').value = a ? a.name : '';
+    $('area-form-name').maxLength = LIMITS.areaNameMaxLen;
+    $('area-form-sort').value = String(a ? a.sortOrder : 0);
+    $('area-form-sort').max = String(LIMITS.sortOrderMax);
+    $('area-form-sort-row').hidden = level === LEVEL.TERRITORY;
+    $('area-form-msg').textContent = '';
+    showSheet('area-form-sheet');
+    $('area-form-name').focus();
+  }
+
+  function closeAreaForm() {
+    if (gAdmin.busy) return;
+    gAdmin.form = null;
+    showSheet(null);
+  }
+
+  function submitAreaForm() {
+    var ctx = gAdmin.form;
+    if (!ctx || gAdmin.busy) return;
+    var name = $('area-form-name').value.trim();
+    var sort = Number($('area-form-sort').value || 0);
+    var a = ctx.id ? eById(ctx.id) : null;
+    var level = a ? a.level : ctx.level;
+    if (!name) { $('area-form-msg').textContent = '区域名を入力してください'; return; }
+    if (!(sort % 1 === 0 && sort >= 0 && sort <= LIMITS.sortOrderMax)) {
+      $('area-form-msg').textContent = '並び順は0〜' + LIMITS.sortOrderMax + 'の整数にしてください';
+      return;
+    }
+    var t = CHANGE_TYPE, type, payload;
+    if (a) {
+      payload = { name: name };
+      if (level === LEVEL.TERRITORY) {
+        // 会衆エリアの名前の変更は境界と一緒に送る(territory.update は境界が必須)
+        type = t.TERRITORY_UPDATE;
+        payload.path = a.path;
+      } else {
+        payload.sortOrder = sort;
+        type = level === LEVEL.AREA ? t.AREA_UPDATE : t.SUBAREA_UPDATE;
+        if (level === LEVEL.AREA) payload.areaId = a.id; else payload.subareaId = a.id;
+      }
+    } else {
+      payload = { name: name, path: ctx.path };
+      if (level === LEVEL.TERRITORY) type = t.TERRITORY_UPDATE;
+      else {
+        payload.sortOrder = sort;
+        type = level === LEVEL.AREA ? t.AREA_CREATE : t.SUBAREA_CREATE;
+        if (level === LEVEL.SUBAREA) payload.areaId = ctx.parentId;
+      }
+    }
+    adminSubmit(type, payload).then(function (res) {
+      gAdmin.form = null;
+      showSheet(null);
+      if (!a) {
+        endPolygonEdit(false);
+        gAdmin.mode = 'idle';
+        gAdmin.selectedId = res.targetId || null;
+      }
+      return afterAdminSave(res);
+    }).catch(function (e) { $('area-form-msg').textContent = e.message; });
+  }
+
+  // ---------- 操作パネル ----------
+
+  function barBtn(text, cls, fn, disabled) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn btn-sm ' + cls;
+    b.textContent = text;
+    b.disabled = !!disabled;
+    b.addEventListener('click', fn);
+    return b;
+  }
+
+  function renderAdminBar() {
+    var actions = $('admin-actions');
+    clearChildren(actions);
+    var status = $('admin-status');
+    if (gAdmin.loadFailed) {
+      status.textContent = '区域を読み込めませんでした。再読み込みしてください';
+      actions.appendChild(barBtn('再読み込み', 'btn-primary', refreshAdminData));
+      actions.appendChild(barBtn('編集を終える', 'btn-ghost', exitAreaEdit));
+      if (gAdmin.busy) setAdminBusy(true);
+      return;
+    }
+    var info = unassignedSummary();
+    var unassignedNote = gAdmin.unassignedCount ? '　未所属の建物 ' + gAdmin.unassignedCount + ' 件（「!」の印）' : '';
+    if (gAdmin.mode === 'draw') {
+      var n = gAdmin.draw.path.length;
+      status.textContent = levelName(gAdmin.draw.level) + 'を描く: 地図をクリックして頂点を置いてください（' + n + ' 点）。最初の点をクリックすると形を閉じます';
+      actions.appendChild(barBtn('形を閉じる', 'btn-primary', closeDraw, n < LIMITS.vertexMin));
+      actions.appendChild(barBtn('1つ戻す', 'btn-ghost', undoDrawPoint, !n));
+      actions.appendChild(barBtn('やめる', 'btn-ghost', function () {
+        if (n >= LIMITS.vertexMin && !confirm('描いた形を破棄しますか？')) return;
+        cancelCurrentOp(); renderAdminShapes(); renderAdminBar();
+      }));
+      if (gAdmin.busy) setAdminBusy(true);
+      return;
+    }
+    if (gAdmin.mode === 'edit') {
+      var ed = gAdmin.edit;
+      status.textContent = levelName(ed.level) + 'の形を調整: 頂点をドラッグして動かす / 辺の中央の点をドラッグして頂点を増やす / 頂点を右クリックで削除';
+      actions.appendChild(barBtn(ed.id ? '保存' : '次へ（名前を入力）', 'btn-primary', saveEdit));
+      actions.appendChild(barBtn('取り消し', 'btn-ghost', function () {
+        var changed = JSON.stringify(polyPath(ed.poly)) !== JSON.stringify(ed.original);
+        if ((changed || !ed.id) && !confirm(ed.id ? '形の変更を取り消しますか？' : '描いた形を破棄しますか？')) return;
+        cancelCurrentOp(); renderAdminShapes(); renderAdminBar();
+      }));
+      if (gAdmin.busy) setAdminBusy(true);
+      return;
+    }
+    var sel = eById(gAdmin.selectedId);
+    var terr = eTerritory();
+    if (!sel) {
+      status.textContent = '区域の編集: 区域をクリックで選択。' + (info ? '未割り当て: ' + info : '未割り当てのエリアはありません') + unassignedNote;
+      if (!terr) actions.appendChild(barBtn('会衆エリアを描く', 'btn-primary', function () { startDraw(LEVEL.TERRITORY, ''); }));
+      if (terr) actions.appendChild(barBtn('会衆エリアを選ぶ', 'btn-ghost', function () { selectAdminArea(terr.id); }));
+      actions.appendChild(barBtn('大区域を追加', terr ? 'btn-primary' : 'btn-ghost', function () { startDraw(LEVEL.AREA, terr.id); }, !terr));
+      actions.appendChild(barBtn('編集を終える', 'btn-ghost', exitAreaEdit));
+      if (gAdmin.busy) setAdminBusy(true);
+      return;
+    }
+    var detail = sel.level === LEVEL.AREA ? '（小区域で覆われていない部分 ' + percentText(unassignedInfo(sel, eOf(LEVEL.SUBAREA, sel.id))) + '）'
+      : sel.level === LEVEL.TERRITORY ? '（大区域で覆われていない部分 ' + percentText(unassignedInfo(sel, eOf(LEVEL.AREA))) + '）' : '';
+    status.textContent = levelName(sel.level) + '「' + sel.name + '」を選択中: 建物 ' + sel.buildingCount + ' 件' + detail + unassignedNote;
+    if (sel.level === LEVEL.AREA) actions.appendChild(barBtn('小区域を追加', 'btn-primary', function () { startDraw(LEVEL.SUBAREA, sel.id); }));
+    actions.appendChild(barBtn('境界を編集', 'btn-ghost', function () { startEditExisting(sel.id); }));
+    actions.appendChild(barBtn('名前・並び順', 'btn-ghost', function () { openAreaForm({ id: sel.id }); }));
+    if (sel.level !== LEVEL.TERRITORY) actions.appendChild(barBtn('削除', 'btn-danger', deleteSelected));
+    var parent = sel.parentId ? eById(sel.parentId) : null;
+    if (parent) actions.appendChild(barBtn('親の' + levelName(parent.level) + 'を選ぶ', 'btn-ghost', function () { selectAdminArea(parent.id); }));
+    actions.appendChild(barBtn('選択を解除', 'btn-ghost', function () { selectAdminArea(null); }));
+    actions.appendChild(barBtn('編集を終える', 'btn-ghost', exitAreaEdit));
+    if (gAdmin.busy) setAdminBusy(true);
+  }
+
+  /** 区域がまだ無いとき(管理者): 編集の入口を目立たせる。 */
+  function onAreasEmpty() {
+    if (IS_ADMIN) $('admin-toggle').classList.add('attention');
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    if (!IS_ADMIN) return; // 管理者以外にはボタンを出さず、処理も動かさない
+    $('admin-toggle').hidden = false;
+    $('admin-toggle').addEventListener('click', enterAreaEdit);
+    $('area-form-save').addEventListener('click', submitAreaForm);
+    ['area-form-name', 'area-form-sort'].forEach(function (id) {
+      $(id).addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitAreaForm(); }
+      });
+    });
+    document.body.classList.add('is-admin');
+    $('area-form-cancel').addEventListener('click', closeAreaForm);
+  });
+</script>

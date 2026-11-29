@@ -3,17 +3,43 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <?!= include('client/styles') ?>
+  <?!= include_('client/styles') ?>
 </head>
 <body>
   <div id="map" role="application" aria-label="訪問先の地図"></div>
 
   <div id="loading" class="loading" role="status" aria-live="polite">地図を読み込み中…</div>
 
-  <!-- ボトムシート型 記録入力モーダル -->
+  <!-- 操作結果の通知(画面上部に固定。タップで閉じる) -->
+  <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+  <!-- 選択中の区域(タップで区域選択) -->
+  <button id="area-chip" class="area-chip" type="button"><span id="area-chip-name" class="name">区域を読み込み中…</span><span class="caret" aria-hidden="true">▼</span></button>
+
+  <button id="fab-add" class="fab" type="button" hidden>＋ 建物を追加</button>
+
+  <!-- 区域の編集(管理者のみ表示。権限の判定はサーバー) -->
+  <button id="admin-toggle" class="admin-toggle" type="button" hidden>区域を編集</button>
+  <div id="admin-bar" class="admin-bar" hidden>
+    <p id="admin-status" class="admin-status" role="status" aria-live="polite"></p>
+    <div id="admin-actions" class="admin-actions"></div>
+  </div>
+
+  <!-- 建物の位置決めモード(十字合わせ) -->
+  <div id="crosshair" class="crosshair" hidden aria-hidden="true"></div>
+  <div id="place-banner" class="place-banner" hidden role="status" aria-live="polite"></div>
+  <div id="place-bar" class="place-bar" hidden>
+    <button id="place-locate" class="btn btn-ghost" type="button" hidden>現在地へ</button>
+    <button id="place-cancel" class="btn btn-ghost" type="button">キャンセル</button>
+    <button id="place-ok" class="btn btn-primary" type="button">ここに決定</button>
+  </div>
+
   <div id="sheet-backdrop" class="backdrop" hidden></div>
+
+  <!-- 記録シート(部屋1つ分)。一戸建ては直接、集合住宅は部屋一覧から開く -->
   <div id="sheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="sheet-title">
     <div class="sheet-handle" aria-hidden="true"></div>
+    <button id="sheet-back" class="link-btn" type="button" hidden>← 部屋一覧に戻る</button>
     <h2 id="sheet-title" class="sheet-title"></h2>
     <p id="sheet-status" class="sheet-status"></p>
 
@@ -28,27 +54,88 @@
     </div>
 
     <label class="field" for="memo">
-      <span>メモ（任意）</span>
+      <span>メモ（任意・先に書いてから ◯ / 空 を押してください）</span>
       <textarea id="memo" maxlength="<?= memoMaxLen ?>" rows="3" placeholder="気づいたこと（任意）"></textarea>
     </label>
 
-    <label class="toggle" for="chk-refusal">
+    <label id="refusal-label" class="toggle" for="chk-refusal">
       <input type="checkbox" id="chk-refusal">
-      <span>この家を「訪問拒否」にする</span>
+      <span id="refusal-text">この部屋を「訪問拒否」にする</span>
     </label>
 
     <p id="sheet-msg" class="sheet-msg" role="alert" aria-live="assertive"></p>
-    <button id="sheet-close" class="btn btn-ghost" type="button">閉じる</button>
+    <button id="sheet-refresh" class="btn btn-ghost" type="button" hidden>最新の状態を確認</button>
+    <div class="row-actions">
+      <button id="sheet-edit" class="btn btn-ghost" type="button">建物を編集</button>
+      <button id="sheet-close" class="btn btn-ghost" type="button">閉じる</button>
+    </div>
+  </div>
+
+  <!-- 部屋一覧シート(集合住宅)。フロアごとに部屋を並べる -->
+  <div id="unit-sheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="unit-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <h2 id="unit-title" class="sheet-title"></h2>
+    <p id="unit-summary" class="sheet-status"></p>
+    <div id="unit-list"></div>
+    <div class="row-actions">
+      <button id="unit-edit" class="btn btn-ghost" type="button">建物を編集</button>
+      <button id="unit-close" class="btn btn-ghost" type="button">閉じる</button>
+    </div>
+  </div>
+
+  <!-- 区域選択シート(大区域 → 小区域) -->
+  <div id="area-sheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="area-sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <h2 id="area-sheet-title" class="sheet-title"></h2>
+    <div id="area-list"></div>
+    <div class="row-actions">
+      <button id="area-close" class="btn btn-ghost" type="button">閉じる</button>
+    </div>
+  </div>
+
+  <!-- 区域の名前・並び順(管理者) -->
+  <div id="area-form-sheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="area-form-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <h2 id="area-form-title" class="sheet-title"></h2>
+    <label class="field" for="area-form-name"><span>区域名</span>
+      <input type="text" id="area-form-name" autocomplete="off">
+    </label>
+    <label id="area-form-sort-row" class="field" for="area-form-sort"><span>並び順（小さいほど一覧の上）</span>
+      <input type="number" id="area-form-sort" min="0" inputmode="numeric">
+    </label>
+    <p id="area-form-msg" class="sheet-msg error" role="alert" aria-live="assertive"></p>
+    <div class="row-actions">
+      <button id="area-form-cancel" class="btn btn-ghost" type="button">キャンセル</button>
+      <button id="area-form-save" class="btn btn-primary" type="button">保存</button>
+    </div>
+  </div>
+
+  <!-- 建物エディタ(作成/編集)。中身は js_building が createElement で組み立てる -->
+  <div id="editor-sheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="editor-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <h2 id="editor-title" class="sheet-title"></h2>
+    <p id="editor-msg" class="sheet-msg" role="alert" aria-live="assertive"></p>
+    <div id="editor-body"></div>
   </div>
 
   <script>
     // サーバー制御値の注入(ユーザー入力ではない)
     var MAP_CONFIG = <?!= mapConfig ?>;
     var STATUS = <?!= statusEnum ?>;
+    var KIND = <?!= kindEnum ?>;
+    var CHANGE_TYPE = <?!= changeType ?>;
+    var CHANGE_STATUS = <?!= changeStatus ?>;
+    var LEVEL = <?!= levelEnum ?>;
+    // 管理者フラグは画面の出し分けにだけ使う(権限の判定はサーバーが毎回行う)
+    var IS_ADMIN = <?!= isAdmin ?>;
+    var LIMITS = <?!= limits ?>;
   </script>
-  <?!= include('client/js_api') ?>
-  <?!= include('client/js_map') ?>
-  <?!= include('client/js_modal') ?>
+  <?!= include_('client/js_api') ?>
+  <?!= include_('client/js_map') ?>
+  <?!= include_('client/js_modal') ?>
+  <?!= include_('client/js_area') ?>
+  <?!= include_('client/js_area_admin') ?>
+  <?!= include_('client/js_building') ?>
 
   <!-- Maps JavaScript API。キーはサーバーが Script Properties から注入(エスケープ出力) -->
   <script src="https://maps.googleapis.com/maps/api/js?key=<?= apiKey ?>&callback=initMap&loading=async" async defer></script>

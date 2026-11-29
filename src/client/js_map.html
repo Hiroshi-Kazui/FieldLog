@@ -1,11 +1,19 @@
 <script>
   /**
-   * 地図初期化・マーカー描画・状態別の見た目。
-   * 色(未訪問=グレー / 会えた=緑 / 空き家=青)に加え、会えた=◯・空き家=空・
-   * 訪問拒否=赤い縁取り+×ラベルで、色のみに依存しない区別をする(色覚多様性対応)。
+   * 地図初期化・建物マーカーの描画と更新。
+   * 一戸建て: 丸。色(未訪問=グレー / 会えた=緑 / 空き家=青)に加え、会えた=◯・空き家=空・
+   *   訪問拒否=赤い縁取り+×ラベルで、色のみに依存しない区別をする(色覚多様性対応)。
+   * 集合住宅: 建物型の記号。中に「会えた部屋数/部屋数」を表示する。進み具合は3段階
+   *   (未着手=グレー / 途中=グレー地に太い緑の縁と薄緑の数字 / 全部屋記録済み=緑)。
    * 視覚マーカーとは別に、透明な大径マーカー(直径約44px)を重ねてタップ域を確保する。
+   * マーカーのラベルにはクライアントが作った値(記号・件数)だけを入れ、ユーザー入力は入れない。
    */
-  var gMap, gMarkers = {};
+  var gMap;
+  var gBuildings = {}; // id -> { data, visible, hit }
+  var gMode = 'normal'; // 'normal' | 'place'(位置決め中はマーカーのタップを無視)
+
+  // 建物型の記号(段のある屋根の四角形)。中心(0,0)付近にラベルを置く
+  var APARTMENT_PATH = 'M -18 -12 L -8 -12 L -8 -20 L 8 -20 L 8 -12 L 18 -12 L 18 14 L -18 14 Z';
 
   function statusColor(status) {
     if (status === STATUS.MET) return '#188038'; // 会えた: 緑
@@ -13,22 +21,62 @@
     return '#9aa0a6'; // 未訪問: グレー
   }
 
-  function markerIcon(m) {
+  function isRecorded(u) {
+    return u.status === STATUS.MET || u.status === STATUS.VACANT;
+  }
+
+  /** 集合住宅の集計(会えた数・記録済み数・部屋数)。 */
+  function apartmentCounts(b) {
+    var met = 0, done = 0;
+    b.units.forEach(function (u) {
+      if (u.status === STATUS.MET) met++;
+      if (isRecorded(u)) done++;
+    });
+    return { met: met, done: done, total: b.units.length };
+  }
+
+  function houseUnit(b) {
+    return b.units[0] || { status: STATUS.NOT_VISITED, doNotVisit: false };
+  }
+
+  function markerIcon(b) {
+    if (b.kind === KIND.APARTMENT) {
+      // 進み具合を3段階で示す: 未着手=グレー / 途中=グレー地に太い緑の縁 / 全部屋記録済み=緑
+      var c = apartmentCounts(b);
+      var allDone = c.total > 0 && c.done === c.total;
+      var started = c.done > 0;
+      return {
+        path: APARTMENT_PATH,
+        scale: 1,
+        fillColor: allDone ? '#188038' : '#5f6368',
+        fillOpacity: 1,
+        strokeColor: !allDone && started ? '#34a853' : '#ffffff',
+        strokeWeight: !allDone && started ? 4 : 2,
+        labelOrigin: new google.maps.Point(0, 2),
+      };
+    }
+    var u = houseUnit(b);
     return {
       path: google.maps.SymbolPath.CIRCLE,
       scale: 12,
-      fillColor: statusColor(m.status),
+      fillColor: statusColor(u.status),
       fillOpacity: 1,
-      strokeColor: m.doNotVisit ? '#c5221f' : '#ffffff',
-      strokeWeight: m.doNotVisit ? 4 : 2,
+      strokeColor: u.doNotVisit ? '#c5221f' : '#ffffff',
+      strokeWeight: u.doNotVisit ? 4 : 2,
     };
   }
 
-  // 色のみに依存しないよう記号も併用。訪問拒否(×)を最優先、次に空き家(空)/会えた(✓)
-  function markerLabel(m) {
-    if (m.doNotVisit) return { text: '×', color: '#ffffff', fontWeight: 'bold', fontSize: '15px' };
-    if (m.status === STATUS.VACANT) return { text: '空', color: '#ffffff', fontWeight: 'bold', fontSize: '12px' };
-    if (m.status === STATUS.MET) return { text: '◯', color: '#ffffff', fontWeight: 'bold', fontSize: '13px' };
+  // 色のみに依存しないよう記号も併用。訪問拒否(×)を最優先、次に空き家(空)/会えた(◯)
+  function markerLabel(b) {
+    if (b.kind === KIND.APARTMENT) {
+      var c = apartmentCounts(b);
+      var partial = c.done > 0 && c.done < c.total;
+      return { text: c.met + '/' + c.total, color: partial ? '#a8f0b8' : '#ffffff', fontWeight: 'bold', fontSize: '12px' };
+    }
+    var u = houseUnit(b);
+    if (u.doNotVisit) return { text: '×', color: '#ffffff', fontWeight: 'bold', fontSize: '15px' };
+    if (u.status === STATUS.VACANT) return { text: '空', color: '#ffffff', fontWeight: 'bold', fontSize: '12px' };
+    if (u.status === STATUS.MET) return { text: '◯', color: '#ffffff', fontWeight: 'bold', fontSize: '13px' };
     return null;
   }
 
@@ -43,6 +91,10 @@
     };
   }
 
+  function buildingTitle(b) {
+    return b.name || '(名称未設定)';
+  }
+
   function initMap() {
     gMap = new google.maps.Map(document.getElementById('map'), {
       center: MAP_CONFIG.CENTER,
@@ -53,53 +105,87 @@
       mapTypeControl: false,
       fullscreenControl: false,
     });
-    loadMarkers();
+    loadAreas();
   }
 
-  function clearMarkers() {
-    Object.keys(gMarkers).forEach(function (id) {
-      gMarkers[id].visible.setMap(null);
-      gMarkers[id].hit.setMap(null);
-    });
-    gMarkers = {};
+  function clearBuildings() {
+    Object.keys(gBuildings).forEach(removeBuilding);
   }
 
-  function loadMarkers() {
-    showLoading(true);
-    callServer('getMarkers')
-      .then(function (data) {
-        clearMarkers();
-        (data.markers || []).forEach(addMarker);
-        showLoading(false);
-        maybeShowHint();
-      })
-      .catch(function (e) {
-        showFatal('マーカーの取得に失敗しました: ' + e.message, true);
-      });
-  }
-
-  function addMarker(m) {
-    var pos = { lat: m.lat, lng: m.lng };
+  function addBuilding(b) {
+    var pos = { lat: b.lat, lng: b.lng };
+    // 選んだ区域の建物だけを地図に出す(js_area の isBuildingInSelection)
+    var shown = isBuildingInSelection(b) ? gMap : null;
     var visible = new google.maps.Marker({
-      position: pos, map: gMap, title: m.name,
-      icon: markerIcon(m), label: markerLabel(m), clickable: false, zIndex: 1,
+      position: pos, map: shown, title: buildingTitle(b),
+      icon: markerIcon(b), label: markerLabel(b), clickable: false, zIndex: 1,
     });
     var hit = new google.maps.Marker({
-      position: pos, map: gMap, title: m.name,
+      position: pos, map: shown, title: buildingTitle(b),
       icon: hitIcon(), cursor: 'pointer', zIndex: 2,
     });
-    var entry = { visible: visible, hit: hit, data: m };
-    hit.addListener('click', function () { openSheet(entry.data); });
-    gMarkers[m.id] = entry;
+    var entry = { data: b, visible: visible, hit: hit };
+    hit.addListener('click', function () {
+      if (gMode !== 'normal') return;
+      openBuilding(entry.data);
+    });
+    gBuildings[b.id] = entry;
   }
 
-  // 保存/トグル後は該当マーカーの見た目だけ差し替える(地図の再ロードなし=課金・体感対策)
-  function refreshMarker(patch) {
-    var entry = gMarkers[patch.id];
+  /** 建物の見た目を最新データで作り直す(地図の再ロードなし=課金・体感対策)。 */
+  function refreshBuilding(b) {
+    var entry = gBuildings[b.id];
     if (!entry) return;
-    entry.data = Object.assign({}, entry.data, patch);
-    entry.visible.setIcon(markerIcon(entry.data));
-    entry.visible.setLabel(markerLabel(entry.data));
+    entry.data = b;
+    var pos = { lat: b.lat, lng: b.lng };
+    entry.visible.setPosition(pos);
+    entry.hit.setPosition(pos);
+    entry.visible.setTitle(buildingTitle(b));
+    entry.hit.setTitle(buildingTitle(b));
+    entry.visible.setIcon(markerIcon(b));
+    entry.visible.setLabel(markerLabel(b));
+    setBuildingVisible(b.id, isBuildingInSelection(b));
+  }
+
+  /** 建物マーカーの表示・非表示(区域の絞り込み用)。 */
+  function setBuildingVisible(id, on) {
+    var entry = gBuildings[id];
+    if (!entry) return;
+    var m = on ? gMap : null;
+    if (entry.visible.getMap() !== m) {
+      entry.visible.setMap(m);
+      entry.hit.setMap(m);
+    }
+  }
+
+  function upsertBuilding(b) {
+    if (gBuildings[b.id]) refreshBuilding(b);
+    else addBuilding(b);
+  }
+
+  function removeBuilding(id) {
+    var entry = gBuildings[id];
+    if (!entry) return;
+    entry.visible.setMap(null);
+    entry.hit.setMap(null);
+    delete gBuildings[id];
+  }
+
+  /** 手元の最新の建物データ(無ければ null)。 */
+  function latestBuilding(id) {
+    return gBuildings[id] ? gBuildings[id].data : null;
+  }
+
+  /** 部屋1つ分の変更(状態・訪問拒否)を手元のデータに反映し、マーカーを更新する。 */
+  function updateUnitLocal(buildingId, patch) {
+    var b = latestBuilding(buildingId);
+    if (!b) return null;
+    var units = b.units.map(function (u) {
+      return u.id === patch.id ? Object.assign({}, u, patch) : u;
+    });
+    var next = Object.assign({}, b, { units: units });
+    refreshBuilding(next);
+    return next;
   }
 
   function showLoading(on) {
@@ -109,7 +195,7 @@
     el.hidden = !on;
   }
 
-  function showFatal(text, retry) {
+  function showFatal(text, retry, retryFn) {
     var el = document.getElementById('loading');
     if (!el) return;
     el.hidden = false;
@@ -119,7 +205,7 @@
       btn.type = 'button';
       btn.className = 'retry-btn';
       btn.textContent = '再試行';
-      btn.addEventListener('click', loadMarkers);
+      btn.addEventListener('click', function () { (retryFn || reloadCurrentArea)(); });
       el.appendChild(btn);
     }
   }
@@ -127,13 +213,15 @@
   // 初回のみの操作ヒント(スマホ不慣れ層向け)。端末に既読を保存し以後は出さない
   function maybeShowHint() {
     try {
-      if (localStorage.getItem('fl_hint_seen')) return;
+      if (localStorage.getItem('fl_hint_seen_v3')) return;
       var el = document.getElementById('loading');
       if (!el) return;
       el.hidden = false;
-      el.textContent = '地図上の丸をタップして記録できます';
-      setTimeout(function () { el.hidden = true; }, 6000);
-      localStorage.setItem('fl_hint_seen', '1');
+      el.textContent = Object.keys(gBuildings).length
+        ? 'マーカーをタップして記録できます。建物は右下の「＋ 建物を追加」から登録できます'
+        : '右下の「＋ 建物を追加」から、訪問先の建物を登録できます';
+      setTimeout(function () { el.hidden = true; }, 7000);
+      localStorage.setItem('fl_hint_seen_v3', '1');
     } catch (e) { /* localStorage 不可環境は無視 */ }
   }
 </script>
