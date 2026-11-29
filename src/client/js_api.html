@@ -5,8 +5,17 @@
    * - タイムアウト付き(既定15秒)
    * - サーバーのエンベロープ({ok,data|error})を解釈して resolve/reject
    */
+  var pendingCalls = 0;
+  /** 通信中の数を数え、1件以上あれば画面中央の印を出す。 */
+  function trackPending(delta) {
+    pendingCalls = Math.max(0, pendingCalls + delta);
+    var el = document.getElementById('spinner');
+    if (el) el.hidden = pendingCalls === 0;
+  }
+
   function callServer(fn, arg, timeoutMs) {
     timeoutMs = timeoutMs || 15000;
+    trackPending(1);
     return new Promise(function (resolve, reject) {
       var settled = false;
       // e.code: 'TIMEOUT' / 'NETWORK'(届いたか不明) またはサーバーのエラーコード(届いて処理された)
@@ -18,11 +27,15 @@
       var timer = setTimeout(function () {
         if (settled) return;
         settled = true;
+        untrack();
         fail('通信がタイムアウトしました', 'TIMEOUT');
       }, timeoutMs);
 
-      function done() { settled = true; clearTimeout(timer); }
+      function done() { settled = true; clearTimeout(timer); untrack(); }
+      var tracked = true;
+      function untrack() { if (tracked) { tracked = false; trackPending(-1); } }
 
+      try {
       google.script.run
         .withSuccessHandler(function (res) {
           if (settled) return;
@@ -36,6 +49,10 @@
           fail(err && err.message ? err.message : '通信に失敗しました', 'NETWORK');
         })
         [fn](arg);
+      } catch (ex) {
+        // 呼び出し自体が失敗した(関数名の誤りなど)。タイムアウトまで通信中の印を残さない
+        if (!settled) { done(); fail(ex && ex.message ? ex.message : '処理に失敗しました', 'INTERNAL'); }
+      }
     });
   }
 
@@ -48,7 +65,7 @@
   var toastTimer = null;
   /**
    * kind: 'success' / '' は約3秒で消える。'error' と 'notice'(重要な案内) はタップするまで残る。
-   * action = { label, fn } を渡すと、通知の中に操作ボタンを出す。
+   * action = { label, fn } を渡すと、通知の中に操作ボタンを出す(消えるまでの時間を約7秒に延ばす)。
    */
   function showToast(text, kind, action) {
     var el = document.getElementById('toast');
@@ -70,6 +87,6 @@
     }
     el.className = 'toast' + (kind ? ' ' + kind : '');
     el.hidden = false;
-    if (!sticky) toastTimer = setTimeout(function () { el.hidden = true; }, 3000);
+    if (!sticky) toastTimer = setTimeout(function () { el.hidden = true; }, action ? 7000 : 3000);
   }
 </script>

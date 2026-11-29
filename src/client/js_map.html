@@ -41,7 +41,7 @@
 
   function markerIcon(b) {
     if (b.kind === KIND.APARTMENT) {
-      // 進み具合を3段階で示す: 未着手=グレー / 途中=グレー地に太い緑の縁 / 全部屋記録済み=緑
+      // 進み具合を3段階で示す: 未着手=グレー / 途中=グレー地に薄緑の数字 / 全部屋記録済み=緑。外枠は常に黒の太線
       var c = apartmentCounts(b);
       var allDone = c.total > 0 && c.done === c.total;
       var started = c.done > 0;
@@ -50,8 +50,8 @@
         scale: 1,
         fillColor: allDone ? '#188038' : '#5f6368',
         fillOpacity: 1,
-        strokeColor: !allDone && started ? '#34a853' : '#ffffff',
-        strokeWeight: !allDone && started ? 4 : 2,
+        strokeColor: '#000000',
+        strokeWeight: 3,
         labelOrigin: new google.maps.Point(0, 2),
       };
     }
@@ -61,8 +61,8 @@
       scale: 12,
       fillColor: statusColor(u.status),
       fillOpacity: 1,
-      strokeColor: u.doNotVisit ? '#c5221f' : '#ffffff',
-      strokeWeight: u.doNotVisit ? 4 : 2,
+      strokeColor: u.doNotVisit ? '#c5221f' : '#000000',
+      strokeWeight: u.doNotVisit ? 4 : 3,
     };
   }
 
@@ -218,8 +218,8 @@
       if (!el) return;
       el.hidden = false;
       el.textContent = Object.keys(gBuildings).length
-        ? 'マーカーをタップして記録できます。建物は右下の「＋ 建物を追加」から登録できます'
-        : '右下の「＋ 建物を追加」から、訪問先の建物を登録できます';
+        ? 'マーカーをタップして記録できます。訪問先は右下の「＋ 訪問先を追加」から登録できます'
+        : '右下の「＋ 訪問先を追加」から、訪問先を登録できます';
       setTimeout(function () { el.hidden = true; }, 7000);
       localStorage.setItem('fl_hint_seen_v3', '1');
     } catch (e) { /* localStorage 不可環境は無視 */ }

@@ -42,7 +42,8 @@ var CONFIG = {
   // 部屋の状態 enum(units.status)。未訪問/会えた/空き家 の3値
   STATUS: { NOT_VISITED: 'not_visited', MET: 'met', VACANT: 'vacant' },
   // 訪問結果 enum(visits.result)
-  RESULT: { MET: 'met', VACANT: 'vacant' },
+  // not_visited は「未訪問に戻す」(押し間違いの訂正)。履歴には残し、部屋の状態を未訪問にする
+  RESULT: { MET: 'met', VACANT: 'vacant', NOT_VISITED: 'not_visited' },
   // 建物の種別
   KIND: { HOUSE: 'house', APARTMENT: 'apartment' },
 
@@ -106,3 +107,9 @@ var CONFIG = {
 
   LOCK_TIMEOUT_MS: 10000,
 };
+
+// 記録の結果 → 部屋の状態。値が同じ文字列であることに暗黙に頼らず、enum から組み立てる
+CONFIG.RESULT_TO_STATUS = {};
+CONFIG.RESULT_TO_STATUS[CONFIG.RESULT.MET] = CONFIG.STATUS.MET;
+CONFIG.RESULT_TO_STATUS[CONFIG.RESULT.VACANT] = CONFIG.STATUS.VACANT;
+CONFIG.RESULT_TO_STATUS[CONFIG.RESULT.NOT_VISITED] = CONFIG.STATUS.NOT_VISITED;

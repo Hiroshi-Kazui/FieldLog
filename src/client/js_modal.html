@@ -1,15 +1,19 @@
 <script>
   /**
    * ボトムシート: 部屋一覧(集合住宅・フロア別)と記録シート(部屋1つ分)。
-   * 記録ボタンは ◯(会えた=met) / 空(空き家=vacant) の2つ。× は部屋単位の訪問拒否フラグ。
+   * 記録は 未(未訪問に戻す=not_visited) / ◯(会えた=met) / 空(空き家=vacant) の3択。× は部屋単位の訪問拒否フラグ。
+   * 押し間違いは、正しいボタンを押し直して訂正する(「未」で未訪問に戻せる。確認ダイアログは挟まない)。
    * ユーザー由来の文字列(建物名・部屋番号・メモ)は textContent / createElement のみで反映する(XSS対策)。
    * 通信中は全操作を disabled(二重送信・相互干渉防止)、失敗時はリトライ導線を出す。
+   * 部屋一覧の各行に 未 / ◯ / 空 の3択を置き、今の状態を塗りつぶして示す。マーカー → ボタンの2タップで記録できる
+   * (「未」は未訪問に戻す。メモ・訪問拒否は部屋番号から記録シートへ)。
    */
   var SHEET_IDS = ['sheet', 'unit-sheet', 'editor-sheet', 'area-sheet', 'area-form-sheet'];
   var openSheetId = null;
   var currentBuildingId = null;
   var currentUnitId = null;
   var busy = false;
+  var listBusy = false; // 部屋一覧からの記録の通信中
 
   function $(id) { return document.getElementById(id); }
 
@@ -95,17 +99,16 @@
         h.textContent = floor + '階';
         list.appendChild(h);
       }
+      var line = document.createElement('div');
+      line.className = 'unit-line';
       var row = document.createElement('button');
       row.type = 'button';
       row.className = 'unit-row';
+      row.setAttribute('aria-label', unitLabel(u) + '（' + statusWord(u) + (u.doNotVisit ? '・訪問拒否' : '') + '）の記録シートを開く。メモ・訪問拒否はこちら');
       var lab = document.createElement('span');
       lab.className = 'unit-label';
       lab.textContent = unitLabel(u);
-      var st = document.createElement('span');
-      st.className = 'unit-status st-' + u.status;
-      st.textContent = statusMark(u) + ' ' + statusWord(u);
-      row.appendChild(lab);
-      row.appendChild(st);
+      row.appendChild(lab); // 状態は右の3択ボタンの塗りつぶしで示す
       if (u.doNotVisit) {
         var ng = document.createElement('span');
         ng.className = 'unit-ng';
@@ -117,14 +120,154 @@
         focusRow = row;
       }
       row.addEventListener('click', function () {
+        if (listBusy) return;
         var lb = latestBuilding(b.id);
         var lu = lb ? lb.units.filter(function (x) { return x.id === u.id; })[0] : null;
         openRecordSheet(lb, lu);
       });
-      list.appendChild(row);
+      line.appendChild(row);
+      line.appendChild(quickBtn(b, u, STATUS.NOT_VISITED, '未', '未訪問', 'choice-nv'));
+      line.appendChild(quickBtn(b, u, STATUS.MET, '◯', '会えた', 'choice-met'));
+      line.appendChild(quickBtn(b, u, STATUS.VACANT, '空', '空き家', 'choice-vac'));
+      list.appendChild(line);
     });
     showSheet('unit-sheet');
     if (focusRow) focusRow.scrollIntoView({ block: 'center' });
+  }
+
+  /** 部屋一覧の行に置く3択ボタン(メモなしで即保存)。今の状態のボタンは塗りつぶす。 */
+  function quickBtn(b, u, result, mark, word, cls) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    var on = u.status === result;
+    btn.className = 'btn quick-btn choice ' + cls + (on ? ' on' : '');
+    btn.textContent = mark;
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.setAttribute('aria-label', unitLabel(u) + ' を「' + word + '」' + (result === STATUS.NOT_VISITED ? 'に戻す' : 'で記録') + (on ? '（現在の状態）' : ''));
+    btn.disabled = listBusy;
+    btn.addEventListener('click', function () { quickRecord(b.id, u.id, result, btn); });
+    return btn;
+  }
+
+  function setListBusy(on) {
+    listBusy = on;
+    Array.prototype.forEach.call(document.querySelectorAll('#unit-list .quick-btn'), function (x) { x.disabled = on; });
+    $('unit-close').disabled = on;
+    $('unit-edit').disabled = on;
+    // 記録シートが開いていれば、そちらの操作も止める(同じ部屋への書き込みを同時に走らせない)
+    ['btn-reset', 'btn-met', 'btn-vacant', 'chk-refusal'].forEach(function (id) { $(id).disabled = on || busy; });
+    if (openSheetId === 'sheet' && !busy) setMsg(on ? '別の記録を保存中…' : '', '');
+  }
+
+  /** 状態の値 → 表示の言葉。 */
+  function wordOf(status) {
+    return statusWord({ status: status });
+  }
+
+  /**
+   * 保存できたことを知らせる。
+   * @param {string} label 対象名(空文字なら省略)
+   * @param {string} status 保存後の状態(STATUS の値)
+   */
+  function notifySaved(label, status) {
+    showToast((label ? label + ' を' : '') + '「' + wordOf(status) + '」にしました', 'success');
+  }
+
+  /**
+   * 通知に出す対象名。集合住宅は部屋番号。一戸建ては、いま別の建物を見ているときだけ建物名を出す
+   * (どの家が変わったか取り違えないように)。
+   */
+  function savedLabel(b, u) {
+    if (!b) return '';
+    if (b.kind === KIND.APARTMENT) return u ? unitLabel(u) : '';
+    return currentBuildingId !== b.id ? buildingTitle(b) : '';
+  }
+
+  /** 開いている画面に合わせて「最新の状態を確認」する(記録シートなら同じ部屋を開き直す)。 */
+  function refreshAfterUncertain(buildingId, unitId) {
+    if (openSheetId === 'sheet' && currentUnitId === unitId) refreshCurrentUnit();
+    else refreshUnitList(buildingId, unitId);
+  }
+
+  /**
+   * 部屋一覧の3択ボタンから記録する(メモなし)。
+   * 保存後は、開いている部屋一覧・記録シートの表示を新しい状態に合わせる。
+   */
+  function quickRecord(buildingId, unitId, result, btn) {
+    if (listBusy || busy) { showToast('通信中です。少し待ってから押してください', ''); return; }
+    var cb = latestBuilding(buildingId);
+    var cu = cb ? cb.units.filter(function (x) { return x.id === unitId; })[0] : null;
+    if (cu && result === STATUS.NOT_VISITED && cu.status === STATUS.NOT_VISITED) {
+      showToast(unitLabel(cu) + ' は既に未訪問です', '');
+      return;
+    }
+    setListBusy(true);
+    if (btn) { // 押した場所で保存中と分かるように
+      btn.textContent = '…';
+      btn.classList.add('saving');
+      if (cu) btn.setAttribute('aria-label', unitLabel(cu) + ' を保存中');
+    }
+    if (openSheetId === 'unit-sheet') $('unit-summary').textContent = '保存中…';
+    callServer('recordVisit', { unitId: unitId, memo: '', result: result })
+      .then(function (res) {
+        setListBusy(false);
+        var b = updateUnitLocal(res.buildingId, { id: res.unitId, status: res.status });
+        hideStaleFailure();
+        var nu = b ? b.units.filter(function (x) { return x.id === res.unitId; })[0] : null;
+        notifySaved(savedLabel(b, nu), res.status);
+        if (!b) { if (openSheetId === 'unit-sheet') showSheet(null); return; } // 手元に建物がない(区域が変わった等)
+        if (openSheetId === 'unit-sheet' && currentBuildingId === res.buildingId) openUnitList(b, res.unitId);
+        if (openSheetId === 'sheet' && currentUnitId === res.unitId && nu) {
+          $('sheet-status').textContent = statusText(nu);
+          markCurrentChoice(nu);
+        }
+      })
+      .catch(function (e) {
+        setListBusy(false);
+        var lb = latestBuilding(buildingId);
+        if (lb && openSheetId === 'unit-sheet') openUnitList(lb, unitId, true);
+        if (isUncertainFailure(e)) {
+          // 届いたか分からない失敗では、押し直すと記録が2件になり得るので、取り直してから判断してもらう
+          showToast('保存できたか分かりませんでした。「最新の状態を確認」で部屋の状態を見てから押し直してください。', 'error',
+            { label: '最新の状態を確認', fn: function () { refreshAfterUncertain(buildingId, unitId); } });
+        } else {
+          showToast('「' + wordOf(result) + '」にできませんでした: ' + e.message, 'error',
+            { label: 'もう一度「' + wordOf(result) + '」にする', fn: function () { quickRecord(buildingId, unitId, result, null); } });
+        }
+      });
+  }
+
+  /** 建物データを取り直して開き直す(集合住宅は部屋一覧、一戸建ては記録シート)。 */
+  function refreshUnitList(buildingId, unitId) {
+    if (listBusy || busy) { showToast('通信中です。少し待ってから押してください', ''); return; }
+    // 別の画面(編集・記録シート)に移っていたら、入力中の内容を消さないよう、閉じてから押してもらう
+    if (openSheetId !== 'unit-sheet' && openSheetId !== null) {
+      showToast('いまの画面を閉じてから、もう一度「最新の状態を確認」を押してください', 'notice',
+        { label: '最新の状態を確認', fn: function () { refreshUnitList(buildingId, unitId); } });
+      return;
+    }
+    setListBusy(true);
+    if (openSheetId === 'unit-sheet') $('unit-summary').textContent = '最新の状態を確認中…';
+    reloadCurrentArea()
+      .then(function () {
+        setListBusy(false);
+        if (openSheetId !== 'unit-sheet' && openSheetId !== null) { showToast('最新の状態を読み込みました', ''); return; }
+        var b = latestBuilding(buildingId);
+        if (!b) { showSheet(null); showToast('この建物は見つかりませんでした（削除された可能性があります）', 'error'); return; }
+        var u = b.units.filter(function (x) { return x.id === unitId; })[0];
+        if (b.kind === KIND.APARTMENT) openUnitList(b, unitId, true);
+        else if (u) openRecordSheet(b, u);
+        if (u) showToast('最新の状態: ' + (b.kind === KIND.APARTMENT ? unitLabel(u) + ' ' : '') + statusWord(u), '');
+      })
+      .catch(function (e) {
+        setListBusy(false);
+        var lb = latestBuilding(buildingId);
+        if (lb && openSheetId === 'unit-sheet') openUnitList(lb, unitId, true);
+        if (e && e.code === 'AREA_NOT_FOUND') return; // 区域の読み込み側が案内済み
+        hideStaleFailure(); // 上部の「読み込みに失敗」の帯と二重に出さない(再試行は下の通知のボタンで)
+        showToast('確認できませんでした。電波の良い場所で、もう一度お試しください', 'error',
+          { label: '最新の状態を確認', fn: function () { refreshUnitList(buildingId, unitId); } });
+      });
   }
 
   // ---------- 記録シート(部屋1つ分) ----------
@@ -137,12 +280,13 @@
 
   function setBusy(on) {
     busy = on;
-    $('btn-met').disabled = on;
-    $('btn-vacant').disabled = on;
-    $('chk-refusal').disabled = on;
+    // 部屋一覧側の通信中(listBusy)も考慮する。解除しても、一覧の保存が終わるまでは押せないままにする
+    ['btn-reset', 'btn-met', 'btn-vacant', 'chk-refusal'].forEach(function (id) { $(id).disabled = on || listBusy; });
     $('sheet-back').disabled = on;
     $('sheet-close').disabled = on;
     $('sheet-edit').disabled = on;
+    $('sheet-refresh').disabled = on;
+    $('memo').readOnly = on; // 確認・保存中に打った文字が、開き直しで黙って消えないように
   }
 
   /** 訪問拒否の表示(状態を文字と枠の色でも示す。一戸建ては「この家」、集合住宅は「この部屋」)。 */
@@ -154,6 +298,15 @@
     $('refusal-label').classList.toggle('on', on);
   }
 
+  /** 記録シートの3択ボタンのうち、今の状態のものを塗りつぶす。 */
+  function markCurrentChoice(u) {
+    [['btn-reset', STATUS.NOT_VISITED], ['btn-met', STATUS.MET], ['btn-vacant', STATUS.VACANT]].forEach(function (p) {
+      var on = !!u && u.status === p[1];
+      $(p[0]).classList.toggle('on', on);
+      $(p[0]).setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+
   function openRecordSheet(b, u) {
     if (!b || !u) return;
     currentBuildingId = b.id;
@@ -162,6 +315,7 @@
     $('sheet-title').textContent = isApt ? buildingTitle(b) + '　' + unitLabel(u) : buildingTitle(b);
     $('sheet-back').hidden = !isApt;
     $('sheet-status').textContent = statusText(u);
+    markCurrentChoice(u);
     $('memo').value = '';
     $('sheet-refresh').hidden = true;
     $('chk-refusal').checked = !!u.doNotVisit;
@@ -169,7 +323,9 @@
     setBusy(false);
     setMsg('', '');
     showSheet('sheet');
-    $('btn-met').focus();
+    // 特定のボタンにフォーカスすると選択中に見えるため、見出しに移す(読み上げの起点)
+    $('sheet-title').setAttribute('tabindex', '-1');
+    $('sheet-title').focus();
   }
 
   /** 入力中のメモがあれば確認する。破棄してよければ true。 */
@@ -192,8 +348,10 @@
   }
 
   /** 保存後: 集合住宅は部屋一覧へ戻る(続けて回れるように)、一戸建ては閉じる。 */
-  function afterRecorded(unitId) {
+  function afterRecorded(unitId, notify) {
     setTimeout(function () {
+      setBusy(false); // 保存直後の二重押し防止はここで終える(残すと一覧の3択が通信中扱いのままになる)
+      if (notify) notify();
       if (openSheetId !== 'sheet' || currentUnitId !== unitId) return; // 利用者が既に別の操作に移った
       var b = currentBuilding();
       if (b && b.kind === KIND.APARTMENT) openUnitList(b, unitId);
@@ -201,10 +359,12 @@
     }, 800);
   }
 
-  // result: STATUS.MET(会えた) または STATUS.VACANT(空き家)
+  // result: STATUS.NOT_VISITED(未訪問に戻す) / STATUS.MET(会えた) / STATUS.VACANT(空き家)
   function record(result) {
     var u = currentUnit();
     if (!u || busy) return;
+    if (listBusy) { setMsg('通信中です。少し待ってから押してください', ''); return; }
+    if (result === STATUS.NOT_VISITED && u.status === STATUS.NOT_VISITED) { setMsg('既に未訪問です', ''); return; }
     setBusy(true);
     setMsg('保存中…', '');
     var memo = $('memo').value;
@@ -212,13 +372,15 @@
       .then(function (res) {
         var b = updateUnitLocal(res.buildingId, { id: res.unitId, status: res.status });
         var nu = b ? b.units.filter(function (x) { return x.id === res.unitId; })[0] : null;
-        if (nu && currentUnitId === res.unitId) $('sheet-status').textContent = statusText(nu);
+        if (nu && currentUnitId === res.unitId) {
+          $('sheet-status').textContent = statusText(nu);
+          markCurrentChoice(nu);
+        }
         $('memo').value = '';
         hideStaleFailure();
-        var word = res.status === STATUS.MET ? '◯ 会えた' : '空 空き家';
         setMsg('保存しました', 'success');
-        showToast(word + ' を保存しました', 'success');
-        afterRecorded(res.unitId);
+        var label = savedLabel(b, nu);
+        afterRecorded(res.unitId, function () { notifySaved(label, res.status); });
       })
       .catch(function (e) {
         setBusy(false);
@@ -234,7 +396,7 @@
 
   function toggleRefusal() {
     var u = currentUnit();
-    if (!u || busy) return;
+    if (!u || busy || listBusy) { $('chk-refusal').checked = !!(u && u.doNotVisit); updateRefusalUi(); return; }
     var chk = $('chk-refusal');
     var flag = chk.checked;
     setBusy(true);
@@ -263,26 +425,36 @@
 
   /** 建物データだけを取り直し(地図は読み直さない)、同じ部屋の記録シートを開き直す。 */
   function refreshCurrentUnit() {
+    if (busy || listBusy) { showToast('通信中です。少し待ってから押してください', ''); return; }
+    var keepMemo = $('memo').value; // 開き直してもメモは引き継ぐ(未保存なら、そのまま押し直せる)
     var bid = currentBuildingId;
     var uid = currentUnitId;
-    $('sheet-refresh').disabled = true;
+    setBusy(true); // 読み直し中は記録・拒否・閉じる等を止める(途中で押すと記録が2件になり得る)
+    setMsg('最新の状態を確認中…', '');
     reloadCurrentArea()
       .then(function () {
+        setBusy(false);
+        setMsg('', '');
         var b = latestBuilding(bid);
         var u = b ? b.units.filter(function (x) { return x.id === uid; })[0] : null;
-        $('sheet-refresh').disabled = false;
         if (b && u) {
           openRecordSheet(b, u);
+          $('memo').value = keepMemo;
           showToast('最新の状態: ' + statusWord(u) + (u.doNotVisit ? '（訪問拒否）' : ''), '');
         } else {
           showSheet(null);
           showToast('この部屋は見つかりませんでした（削除された可能性があります）', 'error');
         }
       })
-      .catch(function () {
+      .catch(function (e) {
         // 取り直しに失敗したら、手元の古いデータを「最新」として見せない
-        $('sheet-refresh').disabled = false;
-        showToast('確認できませんでした。電波の良い場所で、もう一度「最新の状態を確認」を押してください', 'error');
+        setBusy(false);
+        setMsg('確認できませんでした', 'error');
+        $('sheet-refresh').hidden = false; // 押し直す手段を画面に残す
+        if (e && e.code === 'AREA_NOT_FOUND') return; // 区域の読み込み側が案内済み
+        hideStaleFailure(); // 上部の「読み込みに失敗」の帯と二重に出さない
+        showToast('確認できませんでした。電波の良い場所で、もう一度「最新の状態を確認」を押してください', 'error',
+          { label: '最新の状態を確認', fn: function () { refreshAfterUncertain(bid, uid); } }); // 押した時点の画面を確かめてから動く
       });
   }
 
@@ -295,20 +467,21 @@
   function openEditorForCurrent() {
     var b = currentBuilding();
     if (!b) return;
-    if (openSheetId === 'sheet' && (busy || !confirmDiscardMemo())) return;
+    if (openSheetId === 'sheet' && (busy || listBusy || !confirmDiscardMemo())) return;
     openEditor(b);
   }
 
   /** 背景タップ・Escape: 開いているシートに応じて閉じる。 */
   function closeCurrentSheet() {
     if (openSheetId === 'sheet') closeRecordSheet();
-    else if (openSheetId === 'unit-sheet') showSheet(null);
+    else if (openSheetId === 'unit-sheet') { if (!listBusy) showSheet(null); }
     else if (openSheetId === 'editor-sheet') closeEditor();
     else if (openSheetId === 'area-sheet') { showSheet(null); showPickAreaHint(); }
     else if (openSheetId === 'area-form-sheet') closeAreaForm();
   }
 
   document.addEventListener('DOMContentLoaded', function () {
+    $('btn-reset').addEventListener('click', function () { record(STATUS.NOT_VISITED); });
     $('btn-met').addEventListener('click', function () { record(STATUS.MET); });
     $('btn-vacant').addEventListener('click', function () { record(STATUS.VACANT); });
     $('chk-refusal').addEventListener('change', toggleRefusal);

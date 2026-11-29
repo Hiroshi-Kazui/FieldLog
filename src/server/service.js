@@ -53,7 +53,8 @@ function validateRecordInput_(input) {
   var errors = [];
   if (!isPlainObject_(input)) return ['入力が不正です'];
   if (!isValidId_(input.unitId)) errors.push('unitId が不正です');
-  if (input.result !== CONFIG.RESULT.MET && input.result !== CONFIG.RESULT.VACANT) {
+  if (input.result !== CONFIG.RESULT.MET && input.result !== CONFIG.RESULT.VACANT &&
+      input.result !== CONFIG.RESULT.NOT_VISITED) {
     errors.push('result が不正です');
   }
   if (input.memo != null && typeof input.memo !== 'string') {

@@ -13,10 +13,13 @@
   <!-- 操作結果の通知(画面上部に固定。タップで閉じる) -->
   <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
+  <!-- サーバーとの通信中に画面中央へ出す印(操作は妨げない) -->
+  <div id="spinner" class="spinner" hidden role="status" aria-label="通信中"><div class="spinner-ring"></div><span>通信中…</span></div>
+
   <!-- 選択中の区域(タップで区域選択) -->
   <button id="area-chip" class="area-chip" type="button"><span id="area-chip-name" class="name">区域を読み込み中…</span><span class="caret" aria-hidden="true">▼</span></button>
 
-  <button id="fab-add" class="fab" type="button" hidden>＋ 建物を追加</button>
+  <button id="fab-add" class="fab" type="button" hidden>＋ 訪問先を追加</button>
 
   <!-- 区域の編集(管理者のみ表示。権限の判定はサーバー) -->
   <button id="admin-toggle" class="admin-toggle" type="button" hidden>区域を編集</button>
@@ -45,6 +48,9 @@
 
     <!-- 主要動線: 記録ボタンはメモより上に置く(キーボードで隠れない) -->
     <div class="btn-row">
+      <button id="btn-reset" class="btn choice choice-nv" type="button" aria-label="未訪問 に戻す">
+        <span class="btn-ico">未</span><span class="btn-txt">未訪問</span>
+      </button>
       <button id="btn-met" class="btn btn-met" type="button" aria-label="会えた を記録">
         <span class="btn-ico">◯</span><span class="btn-txt">会えた</span>
       </button>
@@ -54,7 +60,7 @@
     </div>
 
     <label class="field" for="memo">
-      <span>メモ（任意・先に書いてから ◯ / 空 を押してください）</span>
+      <span>メモ（任意・先に書いてから記録のボタンを押してください）</span>
       <textarea id="memo" maxlength="<?= memoMaxLen ?>" rows="3" placeholder="気づいたこと（任意）"></textarea>
     </label>
 
@@ -76,6 +82,7 @@
     <div class="sheet-handle" aria-hidden="true"></div>
     <h2 id="unit-title" class="sheet-title"></h2>
     <p id="unit-summary" class="sheet-status"></p>
+    <p class="unit-legend">未=未訪問　◯=会えた　空=空き家<br>塗りつぶし＝今の状態。押すとすぐ記録されます（間違えたら正しいボタンを押し直す）</p>
     <div id="unit-list"></div>
     <div class="row-actions">
       <button id="unit-edit" class="btn btn-ghost" type="button">建物を編集</button>

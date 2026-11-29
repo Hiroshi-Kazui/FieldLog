@@ -10,12 +10,11 @@
    */
   var placeCtx = null;  // { mode:'create' } | { mode:'move', buildingId }
   var editorCtx = null; // 作成: { mode:'create', lat, lng, name, kind, floors:[{floor, labels}] }
-                        // 編集: { mode:'edit', buildingId, extraFloors:[], newRooms:{ floor: label },
+                        // 編集: { mode:'edit', buildingId, extraFloors:[{floor, labels}], newRooms:{ floor: label },
                         //        drafts:{ name, units:{ unitId: { label, floor } } } }(未保存の入力。再描画で消さない)
   var editorBusy = false;
   var pendingRequestIds = {}; // 操作キー -> request_id
   var focusAfterRender = null; // 再描画後にフォーカスする入力欄のキー
-  var suggestAfterRender = null; // その欄に例示として出す次の部屋番号
 
   // ---------- 共通 ----------
 
@@ -271,6 +270,7 @@
       return d && ((d.label !== undefined && d.label.trim() !== u.label) || (d.floor !== undefined && Number(d.floor) !== u.floor));
     });
     if (unitDirty) return true;
+    if (ctx.extraFloors.length) return true;
     return Object.keys(ctx.newRooms).some(function (k) { return String(ctx.newRooms[k]).trim(); });
   }
 
@@ -287,7 +287,7 @@
   }
 
   function openCreateEditor(lat, lng) {
-    editorCtx = { mode: 'create', lat: lat, lng: lng, name: '', kind: KIND.HOUSE, floors: [{ floor: 1, labels: [''] }] };
+    editorCtx = { mode: 'create', lat: lat, lng: lng, name: '', kind: KIND.HOUSE, floors: [{ floor: 1, labels: [roomLabel(1, 1)] }] };
     pendingRequestIds = {};
     focusAfterRender = 'name';
     renderEditor();
@@ -322,7 +322,6 @@
     if (editorCtx.mode === 'create') renderCreate(body);
     else renderEdit(body);
     focusAfterRender = null;
-    suggestAfterRender = null;
   }
 
   function kindName(kind) {
@@ -341,7 +340,7 @@
 
   function renderCreate(body) {
     var ctx = editorCtx;
-    $('editor-title').textContent = '建物を追加';
+    $('editor-title').textContent = '訪問先を追加';
 
     var sec = mk('div', 'ed-section');
     var lab = mk('label', 'ed-label', '名称（任意）');
@@ -404,19 +403,16 @@
         var r = mk('div', 'ed-row');
         var key = focusKeyOf(f.floor, i);
         var inp = mkTextInput(v, LIMITS.labelMaxLen, f.floor + '階の部屋番号',
-          '例: ' + (key === focusAfterRender && suggestAfterRender ? suggestAfterRender : f.floor + '01'), key);
+          '例: ' + roomLabel(f.floor, 1), key);
         inp.addEventListener('input', function () { f.labels[i] = inp.value; });
-        // 改行(次へ)キーで次の番号の欄を作る(101 → 102)。部屋の多い建物を少ない操作で登録するため
+        // 改行(次へ)キーで次の番号を入れた欄を作る(101 → 102)。部屋の多い建物を少ない操作で登録するため
         inp.enterKeyHint = 'next';
         inp.addEventListener('keydown', function (e) {
           if (e.key !== 'Enter' || e.isComposing) return;
           e.preventDefault();
           if (countCreateRooms() >= LIMITS.unitMax) return;
-          var v = inp.value.trim();
-          // 次の番号は入力済みにせず例示(placeholder)で見せる。押し忘れの余分な部屋が登録されないように
-          f.labels.splice(i + 1, 0, '');
+          f.labels.splice(i + 1, 0, nextRoomLabel(f.floor, createLabels()));
           focusAfterRender = focusKeyOf(f.floor, i + 1);
-          if (/^[0-9]+$/.test(v)) suggestAfterRender = String(Number(v) + 1);
           renderEditor();
         });
         var del = mkBtn('×', 'btn-ghost btn-sm', function () {
@@ -429,7 +425,7 @@
         sec.appendChild(r);
       });
       var add = mkBtn('＋ ' + f.floor + '階に部屋を追加', 'btn-ghost', function () {
-        f.labels.push('');
+        f.labels.push(nextRoomLabel(f.floor, createLabels()));
         focusAfterRender = 'c:' + f.floor + ':' + (f.labels.length - 1);
         renderEditor();
       });
@@ -437,15 +433,49 @@
       sec.appendChild(add);
     });
     var addFloor = mkBtn('＋ フロアを追加', 'btn-ghost', function () {
-      ctx.floors.push({ floor: maxFloor + 1, labels: [''] });
+      var top = ctx.floors.filter(function (f) { return f.floor === maxFloor; })[0];
+      var n = Math.min(top ? top.labels.length : 1, LIMITS.unitMax - countCreateRooms());
+      ctx.floors.push({ floor: maxFloor + 1, labels: newFloorLabels(maxFloor + 1, n, createLabels()) });
       focusAfterRender = 'c:' + (maxFloor + 1) + ':0';
       renderEditor();
     });
     addFloor.disabled = full || maxFloor >= LIMITS.floorMax;
     sec.appendChild(addFloor);
     sec.appendChild(mk('p', 'ed-note', '部屋は' + LIMITS.unitMax + 'まで登録できます（現在 ' + countCreateRooms() +
-      '）。番号を入れて改行すると、次の番号の欄ができます。部屋は後から追加・修正もできます。'));
+      '）。部屋番号は 101、102… が入ります。違うときは書き換えてください。改行で次の部屋、「フロアを追加」で一番上のフロアと同じ部屋数のフロアができます。'));
     body.appendChild(sec);
+  }
+
+  /** 部屋番号の初期値。フロア番号 + 2桁の連番(1階の1部屋目 = 101、10階の2部屋目 = 1002)。 */
+  function roomLabel(floor, n) {
+    return String(floor) + (n < 10 ? '0' + n : String(n));
+  }
+
+  /** そのフロアで、まだ使われていない最小の部屋番号(101, 102 …)。空いていなければ空欄。 */
+  function nextRoomLabel(floor, used) {
+    for (var n = 1; n <= 99; n++) {
+      var l = roomLabel(floor, n);
+      if (used.indexOf(l) < 0) return l;
+    }
+    return '';
+  }
+
+  /** 新しいフロアに入れる部屋番号を n 個作る(最低1個)。used は重複を避けるために更新する。 */
+  function newFloorLabels(floor, n, used) {
+    var out = [];
+    for (var k = 0; k < Math.max(1, n); k++) {
+      var l = nextRoomLabel(floor, used);
+      out.push(l);
+      used.push(l);
+    }
+    return out;
+  }
+
+  /** 作成フォームに入っている部屋番号(前後の空白を除く)。 */
+  function createLabels() {
+    var out = [];
+    editorCtx.floors.forEach(function (f) { f.labels.forEach(function (v) { out.push(String(v).trim()); }); });
+    return out;
   }
 
   /** 作成フォームの部屋を集める。空欄・重複があればエラー文を返す。 */
@@ -580,10 +610,13 @@
 
     var floors = {};
     b.units.forEach(function (u) { (floors[u.floor] = floors[u.floor] || []).push(u); });
-    ctx.extraFloors.forEach(function (f) { floors[f] = floors[f] || []; });
+    var extraOf = {};
+    ctx.extraFloors.forEach(function (ef) { extraOf[ef.floor] = ef; floors[ef.floor] = floors[ef.floor] || []; });
     var floorNums = Object.keys(floors).map(Number).sort(function (x, y) { return x - y; });
     if (!floorNums.length) { floorNums = [1]; floors[1] = []; }
+    var pending = ctx.extraFloors.reduce(function (n, ef) { return n + ef.labels.length; }, 0);
     var full = b.units.length >= LIMITS.unitMax;
+    var used = editUsedLabels(b);
 
     floorNums.forEach(function (fl) {
       sec.appendChild(mk('h3', 'floor-head', fl + '階'));
@@ -607,8 +640,11 @@
         r.appendChild(mkBtn('削除', 'btn-danger btn-sm', function () { deleteUnit(b, u); }));
         sec.appendChild(r);
       });
+      if (extraOf[fl]) { renderExtraFloor(sec, b, extraOf[fl], full); return; }
       var nr = mk('div', 'ed-row');
-      var ninp = mkTextInput(ctx.newRooms[fl] || '', LIMITS.labelMaxLen, fl + '階に追加する部屋番号', fl + '階に追加する部屋番号', 'n:' + fl);
+      // 追加欄には、そのフロアで空いている次の番号(101, 102 …)を初めから入れておく。書き換えてもよい
+      var nval = ctx.newRooms[fl] !== undefined ? ctx.newRooms[fl] : nextRoomLabel(fl, used);
+      var ninp = mkTextInput(nval, LIMITS.labelMaxLen, fl + '階に追加する部屋番号', fl + '階に追加する部屋番号', 'n:' + fl);
       ninp.addEventListener('input', function () { ctx.newRooms[fl] = ninp.value; });
       var nadd = mkBtn('追加', 'btn-primary btn-sm', function () { addUnit(b, fl, ninp.value); });
       ninp.disabled = full;
@@ -620,15 +656,79 @@
 
     var maxFloor = floorNums[floorNums.length - 1];
     var af = mkBtn('＋ フロアを追加', 'btn-ghost', function () {
-      ctx.extraFloors.push(maxFloor + 1);
-      focusAfterRender = 'n:' + (maxFloor + 1);
+      // 一番上のフロアと同じ部屋数の欄を、101, 102 … の番号入りで作る(上限の残りまで)
+      var top = extraOf[maxFloor] ? extraOf[maxFloor].labels.length : floors[maxFloor].length;
+      var n = Math.min(top || 1, LIMITS.unitMax - b.units.length - pending);
+      ctx.extraFloors.push({ floor: maxFloor + 1, labels: newFloorLabels(maxFloor + 1, n, used.concat(extraLabels())) });
+      focusAfterRender = 'x:' + (maxFloor + 1) + ':0';
       renderEditor();
     });
-    af.disabled = full || maxFloor >= LIMITS.floorMax;
+    af.disabled = full || b.units.length + pending >= LIMITS.unitMax || maxFloor >= LIMITS.floorMax;
     sec.appendChild(af);
     sec.appendChild(mk('p', 'ed-note', '部屋は' + LIMITS.unitMax + 'まで（現在 ' + b.units.length +
-      '）。追加した空のフロアは、部屋を追加すると保存されます。'));
+      '）。部屋番号は 101、102… が入ります。違うときは書き換えてください。追加したフロアは「保存」を押すと登録されます。'));
     body.appendChild(sec);
+  }
+
+  /** 追加途中のフロア(未保存)の部屋欄。番号を直す・欄を消す・まとめて保存する。 */
+  function renderExtraFloor(sec, b, ef, full) {
+    var ctx = editorCtx;
+    ef.labels.forEach(function (v, i) {
+      var r = mk('div', 'ed-row');
+      var inp = mkTextInput(v, LIMITS.labelMaxLen, ef.floor + '階の部屋番号', '例: ' + roomLabel(ef.floor, 1), 'x:' + ef.floor + ':' + i);
+      inp.addEventListener('input', function () { ef.labels[i] = inp.value; });
+      var del = mkBtn('×', 'btn-ghost btn-sm', function () {
+        ef.labels.splice(i, 1);
+        if (!ef.labels.length) ctx.extraFloors = ctx.extraFloors.filter(function (x) { return x !== ef; });
+        renderEditor();
+      });
+      del.setAttribute('aria-label', ef.floor + '階の部屋の入力欄を消す');
+      r.appendChild(inp);
+      r.appendChild(del);
+      sec.appendChild(r);
+    });
+    var pending = ctx.extraFloors.reduce(function (n, x) { return n + x.labels.length; }, 0);
+    var more = mkBtn('＋ ' + ef.floor + '階に部屋を追加', 'btn-ghost', function () {
+      ef.labels.push(nextRoomLabel(ef.floor, editUsedLabels(b).concat(extraLabels())));
+      focusAfterRender = 'x:' + ef.floor + ':' + (ef.labels.length - 1);
+      renderEditor();
+    });
+    more.disabled = full || b.units.length + pending >= LIMITS.unitMax;
+    sec.appendChild(more);
+    var save = mkBtn(ef.floor + '階の' + ef.labels.length + '部屋を保存', 'btn-primary', function () { addFloorUnits(b, ef); });
+    save.disabled = full;
+    sec.appendChild(save);
+  }
+
+  /** 建物に登録済みの部屋番号(前後の空白を除く)。 */
+  function editUsedLabels(b) {
+    return b.units.map(function (u) { return u.label.trim(); });
+  }
+
+  /** 追加途中のフロアに入っている部屋番号。 */
+  function extraLabels() {
+    var out = [];
+    editorCtx.extraFloors.forEach(function (ef) { ef.labels.forEach(function (v) { out.push(String(v).trim()); }); });
+    return out;
+  }
+
+  /** 追加途中のフロアの部屋を、1回の送信でまとめて登録する。 */
+  function addFloorUnits(b, ef) {
+    var seen = {};
+    for (var i = 0; i < ef.labels.length; i++) {
+      var t = String(ef.labels[i]).trim();
+      if (!t) { setEditorMsg('部屋番号が空の欄があります（' + ef.floor + '階）。入力するか × で消してください。', 'error'); return; }
+      if (seen[t] || hasLabel(b, t, null)) { setEditorMsg('部屋番号「' + t + '」が重複しています。', 'error'); return; }
+      seen[t] = true;
+    }
+    var units = ef.labels.map(function (v) { return { floor: ef.floor, label: String(v).trim() }; });
+    runOp(function () {
+      return sendChange(CHANGE_TYPE.UNIT_CREATE, { buildingId: b.id, units: units });
+    }, ef.floor + '階に' + units.length + '部屋を追加しました', function () {
+      if (!editorCtx) return;
+      editorCtx.extraFloors = editorCtx.extraFloors.filter(function (x) { return x !== ef; });
+      renderEditor();
+    });
   }
 
   function hasLabel(b, label, exceptUnitId) {

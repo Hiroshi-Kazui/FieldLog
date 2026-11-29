@@ -633,7 +633,7 @@ function findLiveUnit_(shB, shU, unitId) {
 }
 
 /**
- * 訪問記録を visits に追記し、units.status を result(met / vacant)に更新する。
+ * 訪問記録を visits に追記し、units.status を result(met / vacant / not_visited)に応じて更新する。
  * 追記と status 更新は同一ロック内で行う。
  */
 function appendVisitAndSetUnitStatus_(unitId, memo, email, result) {
@@ -643,6 +643,9 @@ function appendVisitAndSetUnitStatus_(unitId, memo, email, result) {
     var shU = getSheetFrom_(ss, CONFIG.SHEETS.UNITS);
     var shV = getSheetFrom_(ss, CONFIG.SHEETS.VISITS);
     var u = findLiveUnit_(shB, shU, unitId);
+    var map = CONFIG.RESULT_TO_STATUS;
+    var status = Object.prototype.hasOwnProperty.call(map, result) ? map[result] : null;
+    if (!status) throw new Error('INVALID_RESULT'); // 対応表の更新漏れで、書き込む前に止める
     // recorded_by: 「実行=自分」+個人Gmail 利用者では空になり得る(フェーズ1は空を許容 — 計画書§6)
     appendRows_(shV, [[
       u.id,
@@ -651,8 +654,8 @@ function appendVisitAndSetUnitStatus_(unitId, memo, email, result) {
       result,
       String(memo || ''),
     ]]);
-    shU.getRange(u.row, CONFIG.UNITS_COL.STATUS).setValue(result);
-    return { unitId: u.id, buildingId: u.buildingId, status: result };
+    shU.getRange(u.row, CONFIG.UNITS_COL.STATUS).setValue(status);
+    return { unitId: u.id, buildingId: u.buildingId, status: status };
   });
 }
 

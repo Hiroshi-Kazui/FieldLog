@@ -1,6 +1,9 @@
 <style>
   :root { --safe-b: env(safe-area-inset-bottom, 0px); }
   * { box-sizing: border-box; }
+  /* hidden 属性は display 指定のあるクラス(.btn など)より常に優先して隠す */
+  [hidden] { display: none !important; }
+  .sheet-title:focus { outline: none; }
   html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif; font-size: 16px; color: #202124; }
   /* GAS の iframe は中身の実高さで自動リサイズするため、position:fixed だと
      通常フロー高さ0で iframe が潰れて真っ白になる。in-flow の 100vh で高さを確保する。 */
@@ -34,6 +37,7 @@
   .sheet-status { font-size: 16px; color: #3c4043; margin: 0 0 12px; }
 
   .field { display: block; margin: 12px 0; }
+  #memo[readonly] { background: #eee; color: #555; } /* 通信中は入力できないことを見た目でも示す */
   .field span { display: block; font-size: 16px; color: #3c4043; margin-bottom: 4px; }
   textarea {
     width: 100%; font-size: 16px; padding: 10px; border: 1px solid #dadce0;
@@ -54,6 +58,34 @@
   .btn-met:disabled { background: #a8d5b5; cursor: default; }
   .btn-vacant { background: #1a73e8; color: #fff; }
   .btn-vacant:disabled { background: #9bbcf0; cursor: default; }
+  /* 3択(未・◯・空): 今の状態だけ塗りつぶし+黒の太枠、それ以外は白地に色文字。ぱっと見で状態が分かるように */
+  .choice, .btn-row .btn { border: 3px solid #80868b; }
+  .choice-nv { background: #fff; color: #5f6368; }
+  .choice-met { background: #fff; color: #188038; }
+  .choice-vac { background: #fff; color: #1a73e8; }
+  .btn-row .btn-met:not(.on) { background: #fff; color: #188038; }
+  .btn-row .btn-vacant:not(.on) { background: #fff; color: #1a73e8; }
+  .choice.on, .btn-row .btn.on { border-color: #000; color: #fff; }
+  .choice-nv.on { background: #5f6368; }
+  .choice-met.on, .btn-row .btn-met.on { background: #188038; }
+  .choice-vac.on, .btn-row .btn-vacant.on { background: #1a73e8; }
+  /* 通信中: 今の状態の塗りと黒枠は保ったまま、彩度だけ落とす */
+  .choice:disabled, .btn-row .btn:disabled { filter: saturate(.4); cursor: default; }
+  .choice.saving { filter: none; }
+
+  /* 通信中の印(画面中央。タップは下に通す) */
+  .spinner {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 50;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    background: rgba(32,33,36,.85); color: #fff; padding: 16px 20px; border-radius: 14px;
+    font-size: 15px; pointer-events: none;
+  }
+  .spinner[hidden] { display: none; }
+  .spinner-ring {
+    width: 40px; height: 40px; border-radius: 50%;
+    border: 4px solid rgba(255,255,255,.3); border-top-color: #fff; animation: fl-spin .8s linear infinite;
+  }
+  @keyframes fl-spin { to { transform: rotate(360deg); } }
 
   .toggle { display: flex; align-items: center; gap: 10px; min-height: 52px; font-size: 16px; cursor: pointer; padding: 0 12px; border: 2px solid #dadce0; border-radius: 10px; margin: 8px 0; }
   .toggle.on { border-color: #c5221f; background: #fce8e6; color: #c5221f; font-weight: bold; }
@@ -106,7 +138,7 @@
   .admin-status { margin: 0 0 8px; font-size: 16px; color: #202124; }
   .admin-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
-  /* 建物を追加ボタン(右下・親指で届く位置) */
+  /* 訪問先を追加ボタン(右下・親指で届く位置) */
   .fab {
     position: fixed; right: 16px; bottom: calc(24px + var(--safe-b)); z-index: 4;
     min-height: 52px; padding: 0 20px; border: none; border-radius: 26px;
@@ -148,8 +180,15 @@
   .unit-status.st-met { color: #188038; }
   .unit-status.st-vacant { color: #1a73e8; }
   .unit-status.st-not_visited { color: #5f6368; }
-  .unit-ng { color: #c5221f; font-size: 16px; font-weight: bold; }
-  .unit-row.just-saved { border: 2px solid #188038; background: #e6f4ea; }
+  .unit-ng { color: #c5221f; font-size: 16px; font-weight: bold; white-space: nowrap; }
+  /* 保存直後の行: 状態の色(緑・青・灰)と無関係な強調にする */
+  .unit-row.just-saved { border: 3px solid #202124; background: #fef7e0; }
+  .unit-legend { margin: 4px 0 8px; font-size: 16px; color: #3c4043; line-height: 1.5; }
+  /* 部屋一覧の行: 部屋番号(記録シートを開く) + 未 / ◯ / 空 の3択ボタン */
+  .unit-line { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .unit-line .unit-row { flex: 1; min-width: 4.5em; margin: 0; padding: 8px 10px; }
+  .unit-line .unit-label { word-break: keep-all; overflow-wrap: anywhere; }
+  .quick-btn { flex: none; width: 56px; min-height: 52px; padding: 0; margin: 0; font-size: 20px; font-weight: bold; border-radius: 10px; }
   .empty-note { color: #5f6368; font-size: 15px; }
 
   /* 建物エディタ */

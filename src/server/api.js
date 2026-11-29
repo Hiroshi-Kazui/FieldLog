@@ -120,7 +120,7 @@ function submitChange(input) {
   }
 }
 
-/** 部屋の訪問記録(会えた / 空き家)を保存し、部屋の状態を更新する。 */
+/** 部屋の訪問記録(会えた / 空き家 / 未訪問に戻す)を保存し、部屋の状態を更新する。 */
 function recordVisit(input) {
   try {
     var errors = validateRecordInput_(input);
@@ -193,6 +193,7 @@ var ERROR_CODE_MAP_ = {
   LIMIT_UNITS_PER_BUILDING: 'LIMIT_EXCEEDED',
   LIMIT_BUILDINGS: 'LIMIT_EXCEEDED',
   LIMIT_TOTAL_UNITS: 'LIMIT_EXCEEDED',
+  INVALID_RESULT: 'INVALID_INPUT',
   CONSTRAINT_TO_HOUSE: 'CONSTRAINT',
   CONSTRAINT_NOT_APARTMENT: 'CONSTRAINT',
   CONSTRAINT_HOUSE_UNIT: 'CONSTRAINT',
@@ -262,6 +263,8 @@ function userMessage_(e) {
       return 'この操作は現在受け付けていません。管理者にお問い合わせください。';
     case 'FORBIDDEN':
       return 'この操作を行う権限がありません。';
+    case 'INVALID_RESULT':
+      return '記録の種類が正しくありません。画面を再読み込みしてください。';
     case 'SPREADSHEET_ID_MISSING':
     case 'SHEET_NOT_FOUND':
       return 'データの初期化が未完了です。管理者にお問い合わせください。';
